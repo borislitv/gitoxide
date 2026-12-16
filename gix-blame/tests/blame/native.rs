@@ -1952,6 +1952,21 @@ fn unrelated_roots_retain_each_selected_origin() {
 }
 
 #[test]
+fn a_gitlink_is_not_a_blob_origin_for_its_replacement() {
+    let repo = Repo::new();
+    let root = repo.commit(&[(b"f", b"same\n", "100644")], &[], 5);
+    let tree = repo.git(&["mktree"], format!("160000 commit {root}\tf\n").as_bytes());
+    let tree = std::str::from_utf8(&tree).expect("hex tree ID").trim();
+    let linked = repo.object(
+        "commit",
+        format!("tree {tree}\nparent {root}\nauthor A <a@example.invalid> 10 +0000\ncommitter A <a@example.invalid> 10 +0000\n\nGitlink\n").as_bytes(),
+    );
+    let file = repo.commit(&[(b"f", b"same\n", "100755")], &[linked], 15);
+    let native = repo.assert_blame_with_mapping_work(file, b"f", Some(0));
+    assert_eq!(native[0].commit, file, "the former file must not supply the new origin");
+}
+
+#[test]
 fn same_bytes_across_a_file_symlink_type_change_are_not_the_same_origin() {
     let repo = Repo::new();
     let root = repo.commit(&[(b"f", b"same", "100644")], &[], 5);
