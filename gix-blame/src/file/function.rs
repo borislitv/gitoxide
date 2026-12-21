@@ -8,6 +8,7 @@ use gix_hash::ObjectId;
 use gix_object::{
     FindExt,
     bstr::{BStr, BString},
+    tree::EntryMode,
 };
 use gix_traverse::commit::find as find_commit;
 use smallvec::SmallVec;
@@ -1623,9 +1624,7 @@ fn file_impl<'seed>(
                 }
                 if let Some((parent_entry_id, parent_mode)) = parent_entry {
                     let no_change_in_entry = entry_id == parent_entry_id
-                        && current_mode.is_some_and(|mode| {
-                            mode.is_link() == parent_mode.is_link() && mode.is_blob() == parent_mode.is_blob()
-                        });
+                        && current_mode.is_some_and(|mode| same_file_type(parent_mode, mode));
                     if pid == 0 {
                         previous_entry = Some((
                             *parent_id,
@@ -2075,6 +2074,12 @@ enum TreeDiffChange {
     },
 }
 
+// Git treats a type change as an addition for origin discovery. Executable
+// bits do not affect attribution, and a gitlink never names a file to diff.
+fn same_file_type(before: EntryMode, after: EntryMode) -> bool {
+    (before.is_blob() && after.is_blob()) || (before.is_link() && after.is_link())
+}
+
 impl From<gix_diff::tree::recorder::Change> for TreeDiffChange {
     fn from(value: gix_diff::tree::recorder::Change) -> Self {
         use gix_diff::tree::recorder::Change;
@@ -2087,7 +2092,7 @@ impl From<gix_diff::tree::recorder::Change> for TreeDiffChange {
                 entry_mode,
                 oid,
                 ..
-            } if previous_entry_mode.is_link() != entry_mode.is_link() => Self::Addition { id: oid },
+            } if !same_file_type(previous_entry_mode, entry_mode) => Self::Addition { id: oid },
             Change::Modification { previous_oid, oid, .. } => Self::Modification {
                 previous_id: previous_oid,
                 id: oid,
@@ -2108,14 +2113,14 @@ impl From<gix_diff::tree_with_rewrites::Change> for TreeDiffChange {
                 entry_mode,
                 id,
                 ..
-            } if previous_entry_mode.is_link() != entry_mode.is_link() => Self::Addition { id },
+            } if !same_file_type(previous_entry_mode, entry_mode) => Self::Addition { id },
             Change::Modification { previous_id, id, .. } => Self::Modification { previous_id, id },
             Change::Rewrite {
                 source_entry_mode,
                 entry_mode,
                 id,
                 ..
-            } if source_entry_mode.is_link() != entry_mode.is_link() => Self::Addition { id },
+            } if !same_file_type(source_entry_mode, entry_mode) => Self::Addition { id },
             Change::Rewrite {
                 source_location,
                 source_id,
@@ -2260,14 +2265,14 @@ fn tree_diff_controlled_at_file_path(
                         entry_mode,
                         id,
                         ..
-                    } if previous_entry_mode.is_link() != entry_mode.is_link() => TreeDiffChange::Addition { id },
+                    } if !same_file_type(previous_entry_mode, entry_mode) => TreeDiffChange::Addition { id },
                     ChangeRef::Modification { previous_id, id, .. } => TreeDiffChange::Modification { previous_id, id },
                     ChangeRef::Rewrite {
                         source_entry_mode,
                         entry_mode,
                         id,
                         ..
-                    } if source_entry_mode.is_link() != entry_mode.is_link() => TreeDiffChange::Addition { id },
+                    } if !same_file_type(source_entry_mode, entry_mode) => TreeDiffChange::Addition { id },
                     ChangeRef::Rewrite {
                         source_location,
                         source_id,
