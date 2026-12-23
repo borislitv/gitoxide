@@ -15,7 +15,16 @@
 #![forbid(unsafe_code)]
 
 mod types;
-pub use types::{BlameEntry, BlamePathEntry, BlameRanges, Options, Outcome, PreviousRevision, Start, Statistics};
+pub use types::{
+    BlameEntry, BlamePathEntry, BlameRanges, Options, Outcome, PreviousRevision, Start, Statistics, Tuning,
+};
 
 mod file;
-pub use file::function::{CommitMetadata, file};
+pub mod memo;
+pub mod native;
+pub use file::function::segments;
+pub use file::function::{
+    AdmittedOutcome, CommitMetadata, file, file_with_allocations, file_with_allocations_and_completed_attribution,
+    file_with_allocations_and_trace, file_with_allocations_trace_and_memo, file_with_allocations_trace_and_raw_blobs,
+    file_with_control, file_with_tuning,
+};

@@ -1793,6 +1793,7 @@ name = "gix-blame"
 version = "0.21.0"
 dependencies = [
  "criterion",
+ "gix-commitgraph",
  "gix-date",
  "gix-diff",
  "gix-discover",
