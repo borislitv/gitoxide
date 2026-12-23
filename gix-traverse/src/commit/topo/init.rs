@@ -1,6 +1,6 @@
-use gix_error::Result;
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
+use gix_error::{OptionExt, Result};
 use gix_hash::{ObjectId, oid};
 use gix_revwalk::PriorityQueue;
 
@@ -22,6 +22,7 @@ pub struct Builder<Find, Predicate> {
     tips: Vec<ObjectId>,
     tips_seen: HashSet<ObjectId>,
     ends: Vec<ObjectId>,
+    admission: Option<Arc<super::admission::State>>,
 }
 
 impl<Find> Builder<Find, fn(&oid) -> bool>
@@ -51,6 +52,7 @@ where
             tips_seen: Default::default(),
             ends: Default::default(),
             predicate: |_| true,
+            admission: None,
         }
     }
 
@@ -71,6 +73,7 @@ where
             tips_seen: self.tips_seen,
             ends: self.ends,
             predicate,
+            admission: self.admission,
         }
     }
 }
@@ -122,6 +125,16 @@ where
         self
     }
 
+    /// Pre-admit a complete physical traversal before allocating its maps, queues
+    /// or Find buffer. The controlled profile excludes commit-graph shortcuts and
+    /// permits at most 1,024 tips/ends so initial sorting is a bounded operation.
+    /// Hidden ancestry is explored completely within the same inventory, without a date cutoff.
+    /// `Find` must honor `limits.buffer_bytes` without growing the supplied Vec.
+    pub fn with_admission(mut self, budget: Arc<dyn super::Budget>, limits: super::Limits) -> Result<Self> {
+        self.admission = Some(Arc::new(super::admission::State::new(budget, limits)?));
+        Ok(self)
+    }
+
     /// Build a new [`Topo`] instance.
     ///
     /// Without a commit graph, this visits the visible history before yielding commits.
@@ -131,8 +144,31 @@ where
     /// history and computes indegrees before yielding, while still using the graph for lookups.
     /// An unreadable graph parent edge restarts the walk from the object database and skips commits already yielded.
     pub fn build(self) -> Result<Topo<Find, Predicate>> {
+        if self.admission.is_some() {
+            return Err(gix_error::validation("use build_admitted to retain parent-list admission").into());
+        }
+        self.build_inner()
+    }
+
+    /// Build an iterator whose returned values retain admission for owned parent
+    /// lists even after the iterator itself has been destroyed.
+    pub fn build_admitted(self) -> Result<super::AdmittedTopo<Find, Predicate>> {
+        let admission = self
+            .admission
+            .clone()
+            .ok_or_raise(|| gix_error::validation("topo admission is required"))?;
+        let inner = self.build_inner()?;
+        Ok(super::AdmittedTopo { inner, admission })
+    }
+
+    fn build_inner(self) -> Result<Topo<Find, Predicate>> {
+        if self.admission.is_some() && (self.commit_graph.is_some() || self.tips.len() + self.ends.len() > 1024) {
+            return Err(gix_error::validation("controlled topo requires physical reads and bounded tips").into());
+        }
         let mut w = Topo {
-            odb_first_parent_only: matches!(self.parents, Parents::First)
+            // Admitted walks account for all physical edges, including hidden side ancestry.
+            odb_first_parent_only: self.admission.is_none()
+                && matches!(self.parents, Parents::First)
                 && (self.commit_graph.is_none() || self.ends.is_empty()),
             commit_graph: self.commit_graph,
             graph_commits: Vec::new(),
@@ -148,10 +184,13 @@ where
             parents: self.parents,
             min_gen: u64::MAX,
             buf: vec![],
+            admission: self.admission,
         };
+        w.reserve_admitted()?;
         let mut tips = Vec::new();
         for tip_id in &self.tips {
-            let idx = intern(&mut w.commits, &mut w.commit_idx_by_id, tip_id)?;
+            w.check_admission()?;
+            let idx = intern(&mut w.commits, &mut w.commit_idx_by_id, tip_id, w.admission.as_deref())?;
             if is_selected(&mut w.commits, &mut w.predicate, idx) {
                 tips.push(idx);
             }
@@ -159,7 +198,7 @@ where
         let ends: Vec<_> = self
             .ends
             .iter()
-            .map(|end_id| intern(&mut w.commits, &mut w.commit_idx_by_id, end_id))
+            .map(|end_id| intern(&mut w.commits, &mut w.commit_idx_by_id, end_id, w.admission.as_deref()))
             .collect::<Result<_>>()?;
         let had_graph = w.commit_graph.is_some();
         if let Err(err) = w.initialize(&tips, &ends) {
@@ -208,6 +247,11 @@ where
             .map(|idx| (*idx, tip_flags))
             .chain(ends.iter().map(|idx| (*idx, end_flags)))
         {
+            // Repeated ends and tips that are also ends share one physical queue entry.
+            if self.commits[idx.index()].flags.contains(WalkFlags::Explored) {
+                self.commits[idx.index()].flags |= flags;
+                continue;
+            }
             self.load(idx)?;
             let priority = self.priority(idx);
             let commit = &mut self.commits[idx.index()];
@@ -219,7 +263,11 @@ where
             self.indegree_queue.insert(priority, idx);
         }
 
-        if self.commit_graph.is_none() && !ends.is_empty() {
+        if self.admission.is_some() && !ends.is_empty() {
+            // The date-based frontier uses separate maps and a separate Find buffer. Settle all
+            // hidden marks in the preallocated exploration queue before counting indegrees instead.
+            self.explore_to_depth(0)?;
+        } else if self.commit_graph.is_none() && !ends.is_empty() {
             let mut sorted_tips: Vec<_> = tips.iter().map(|idx| self.commits[idx.index()].id).collect();
             let end_ids: Vec<_> = ends.iter().map(|idx| self.commits[idx.index()].id).collect();
             sorted_tips.sort_unstable();
@@ -230,13 +278,13 @@ where
                 None,
                 self.parents,
                 |id| {
-                    let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id)?;
+                    let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id, None)?;
                     Ok(is_selected(&mut self.commits, &mut self.predicate, idx))
                 },
             )?;
             // Limit the range before computing indegrees, as Git does before sorting a limited walk.
             for id in hidden.keys().chain(&end_ids) {
-                let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id)?;
+                let idx = intern(&mut self.commits, &mut self.commit_idx_by_id, id, None)?;
                 self.commits[idx.index()].flags |= WalkFlags::Uninteresting | WalkFlags::Pruned;
             }
         } else {
@@ -275,6 +323,6 @@ where
         }
 
         self.topo_queue.initial_sort();
-        Ok(())
+        self.check_admission()
     }
 }

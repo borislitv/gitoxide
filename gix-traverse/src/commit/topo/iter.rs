@@ -39,6 +39,14 @@ impl Queue {
         }
     }
 
+    pub(super) fn try_reserve_exact(&mut self, capacity: usize) -> Result {
+        match self {
+            Self::Date(queue) => queue.try_reserve_exact(capacity),
+            Self::Topo(queue) => queue.try_reserve_exact(capacity),
+        }
+        .or_raise(|| message("could not allocate admitted topological queue"))
+    }
+
     fn pop(&mut self) -> Option<CommitIdx> {
         match self {
             Self::Date(q) => q.pop().map(|(_, idx)| idx),
@@ -100,6 +108,7 @@ where
             self.explore_to_depth(generation)?;
 
             for parent_idx in self.collect_parents(idx)? {
+                self.check_admission()?;
                 let parent = &mut self.commits[parent_idx.index()];
                 if parent.flags.contains(WalkFlags::HasIndegree) {
                     parent.indegree = parent
@@ -137,6 +146,7 @@ where
             self.process_parents(idx, &parents)?;
 
             for parent_idx in parents {
+                self.check_admission()?;
                 let parent = &mut self.commits[parent_idx.index()];
                 if !parent.flags.contains(WalkFlags::Explored) {
                     parent.flags |= WalkFlags::Explored;
@@ -152,6 +162,7 @@ where
         self.process_parents(idx, &parents)?;
 
         for parent_idx in parents {
+            self.check_admission()?;
             let parent = &self.commits[parent_idx.index()];
             if parent.flags.contains(WalkFlags::Uninteresting) {
                 continue;
@@ -224,6 +235,7 @@ where
 
         let mut parents = SmallVec::new();
         for pool_idx in self.commits[idx.index()].parents_range(first_only) {
+            self.check_admission()?;
             let parent_idx = self.parents_pool[pool_idx];
             if uninteresting || is_selected(&mut self.commits, &mut self.predicate, parent_idx) {
                 parents.push(parent_idx);
@@ -237,6 +249,7 @@ where
 
     /// Read generation and commit time of the commit at `idx`, unless this was done before.
     pub(super) fn load(&mut self, idx: CommitIdx) -> Result {
+        self.check_admission()?;
         let commit = &mut self.commits[idx.index()];
         if commit.flags.contains(WalkFlags::Loaded) {
             return Ok(());
@@ -263,6 +276,7 @@ where
 
     /// Read the parents of the loaded commit at `idx`, unless this was done before.
     pub(super) fn load_parents(&mut self, idx: CommitIdx, first_only: bool) -> Result {
+        self.check_admission()?;
         let commit = &self.commits[idx.index()];
         if commit.flags.contains(WalkFlags::ParentsLoaded) || (first_only && commit.parents_len != 0) {
             return Ok(());
@@ -283,7 +297,12 @@ where
                     return Err(err);
                 }
             };
-            let parent_idx = intern(&mut self.commits, &mut self.commit_idx_by_id, graph.id_at(parent_pos))?;
+            let parent_idx = intern(
+                &mut self.commits,
+                &mut self.commit_idx_by_id,
+                graph.id_at(parent_pos),
+                None,
+            )?;
             let parent = &mut self.commits[parent_idx.index()];
             parent.flags |= WalkFlags::InGraph;
             graph_commit_slot(&mut self.graph_commits, parent_idx).pos = parent_pos;
@@ -303,13 +322,22 @@ where
             .find
             .find_commit_iter(&self.commits[idx.index()].id, &mut self.buf)?;
         let mut commit_time = 0;
+        let admission = self.admission.as_deref();
         for token in commit_iter {
             use gix_object::commit::ref_iter::Token as T;
+            if let Some(admission) = admission {
+                admission.check()?;
+            }
             match token {
                 Ok(T::Tree { .. }) => continue,
                 Ok(T::Parent { id }) => {
                     if !self.odb_first_parent_only || self.parents_pool.len() == parents_start {
-                        let parent_idx = intern(&mut self.commits, &mut self.commit_idx_by_id, &id)?;
+                        if admission.is_some_and(|state| self.parents_pool.len() >= state.limits.edges) {
+                            return Err(
+                                gix_error::validation("controlled topo complete parent edge bound exceeded").into(),
+                            );
+                        }
+                        let parent_idx = intern(&mut self.commits, &mut self.commit_idx_by_id, &id, admission)?;
                         self.parents_pool.push(parent_idx);
                     }
                 }
@@ -344,6 +372,9 @@ where
     }
 
     fn pop_commit(&mut self) -> Option<Result<Info>> {
+        if let Err(err) = self.check_admission() {
+            return Some(Err(err));
+        }
         loop {
             let idx = self.topo_queue.pop()?;
             self.commits[idx.index()].indegree = 0;
@@ -359,6 +390,9 @@ where
             let commit = &self.commits[idx.index()];
             let mut parent_ids = ParentIds::new();
             for parent_idx in &self.parents_pool[commit.parents_range(matches!(self.parents, Parents::First))] {
+                if let Err(err) = self.check_admission() {
+                    return Some(Err(err));
+                }
                 parent_ids.push(self.commits[parent_idx.index()].id);
             }
             let (generation, ancestry_generation) = match &self.commit_graph {
@@ -420,6 +454,7 @@ pub(super) fn intern(
     commits: &mut Vec<Commit>,
     commit_idx_by_id: &mut HashTable<CommitIdx>,
     commit_id: &oid,
+    admission: Option<&super::admission::State>,
 ) -> Result<CommitIdx> {
     use std::hash::BuildHasher;
     let hasher = gix_hashtable::hash::Builder;
@@ -430,6 +465,9 @@ pub(super) fn intern(
     ) {
         Entry::Occupied(entry) => Ok(*entry.get()),
         Entry::Vacant(entry) => {
+            if admission.is_some_and(|state| commits.len() >= state.limits.commits) {
+                return Err(gix_error::validation("controlled topological commit bound exceeded").into());
+            }
             let idx = CommitIdx(
                 u32::try_from(commits.len()).or_raise(|| message("too many commits in the topological walk"))?,
             );
