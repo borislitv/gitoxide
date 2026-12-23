@@ -14,3 +14,22 @@ fn git_is_space() {
         );
     }
 }
+
+#[test]
+fn biased_offsets_reject_overflow_before_consuming_another_byte() -> std::io::Result<()> {
+    use gix_utils::decode::leb64_from_read;
+
+    let max = [0x80, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0x7f];
+    assert_eq!(leb64_from_read(max.as_slice())?, (u64::MAX, 10));
+    let mut overflow = &[0x80; 11][..];
+    assert_eq!(
+        leb64_from_read(&mut overflow).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(overflow, &[0x80], "the next field must not be consumed");
+    assert_eq!(
+        leb64_from_read(&[0x80; 9][..]).unwrap_err().kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    Ok(())
+}
