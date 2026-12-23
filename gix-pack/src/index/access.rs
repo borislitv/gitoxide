@@ -173,15 +173,22 @@ where
 
     /// Check large-offset references and the correspondence between the two offset tables.
     pub(crate) fn verify_offsets(&self, should_interrupt: &dyn Fn() -> bool) -> Result {
-        if should_interrupt() {
-            bail!(cancelled("Interrupted"));
-        }
+        self.verify_offsets_controlled(&|| {
+            if should_interrupt() {
+                bail!(cancelled("Interrupted"));
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn verify_offsets_controlled(&self, check: &dyn Fn() -> Result) -> Result {
+        check()?;
         if self.version == index::Version::V2 {
             let offsets = &self.data[self.offset_pack_offset_v2()..self.offset_pack_offset64_v2()];
             let mut references = 0;
             for (index, offset) in offsets.as_chunks::<N32_SIZE>().0.iter().enumerate() {
-                if index.is_multiple_of(10_000) && should_interrupt() {
-                    bail!(cancelled("Interrupted"));
+                if index.is_multiple_of(8192) {
+                    check()?;
                 }
                 if crate::read_u32(offset) & N32_HIGH_BIT != 0 {
                     self.pack_offset_at_index(index as EntryIndex)?;

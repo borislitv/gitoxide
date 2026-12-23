@@ -2,6 +2,8 @@
 
 use crate::Compression;
 
+mod controlled;
+pub use controlled::Compress;
 mod sirocco_backend;
 use sirocco_backend::Backend;
 

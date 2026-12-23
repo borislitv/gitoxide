@@ -92,7 +92,7 @@ mod decode_entry {
     use gix_error::Result;
     use gix_pack::{
         cache::{self, DecodeEntry},
-        data::{DecodeLimits, File, decode::entry::ResolvedBase},
+        data::{self, DecodeLimits, File, decode::entry::ResolvedBase},
     };
 
     use crate::{SMALL_PACK, data::file::pack_at, fixture_path, fixup};
@@ -306,6 +306,360 @@ mod decode_entry {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn intermediate_cache_reuses_a_shared_base_without_changing_sibling_bytes() -> gix_testtools::TestResult {
+        // Native verify-pack identifies offsets 3033 and 3094 as two-link
+        // siblings whose shared, one-link base is at offset 3009.
+        for retain_intermediates in [false, true] {
+            let pack = pack_at(SMALL_PACK);
+            let mut lru = cache::lru::MemoryCappedHashmap::new(16 * 1024);
+            let mut never = cache::Never;
+            let cache: &mut dyn DecodeEntry = if retain_intermediates { &mut lru } else { &mut never };
+            let mut buffer = Vec::new();
+            let mut inflate = Default::default();
+            for (offset, expected_id, expected_deltas) in [
+                (3033, "b8aa61be84b78d7fcff788e8d844406cc97132bf", 2),
+                (
+                    3094,
+                    "56e9f55deff1ffc20cf0cc66b866cba6b6886577",
+                    if retain_intermediates { 1 } else { 2 },
+                ),
+            ] {
+                let outcome =
+                    pack.decode_entry(pack.entry(offset)?, &mut buffer, &mut inflate, &|_, _| Ok(None), cache)?;
+                assert_eq!(
+                    gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, &buffer)?,
+                    gix_hash::ObjectId::from_hex(expected_id.as_bytes())?,
+                    "cached bases must preserve the object identity reported by native verify-pack"
+                );
+                assert_eq!(
+                    outcome.num_deltas, expected_deltas,
+                    "the second sibling must reuse the decoded shared base only in the enabled mode"
+                );
+                assert_eq!(outcome.kind, gix_object::Kind::Blob);
+            }
+        }
+        Ok(())
+    }
+
+    /// A caller-provided base for this one pack. Changing the file's limits invalidates
+    /// upstream LRU keys, so pre-seed the base bytes independently of that cache.
+    struct SeededBase {
+        offset: u64,
+        data: Vec<u8>,
+        compressed: usize,
+        append: bool,
+        stored: bool,
+    }
+
+    impl DecodeEntry for SeededBase {
+        fn append_output(&self) -> bool {
+            self.append
+        }
+
+        fn get_borrowed(&mut self, _: cache::Id, offset: u64) -> Option<(gix_object::Kind, &[u8], usize)> {
+            (offset == self.offset).then_some((gix_object::Kind::Blob, &self.data, self.compressed))
+        }
+
+        fn get(&mut self, _: cache::Id, _: u64, _: &mut Vec<u8>) -> Option<(gix_object::Kind, usize)> {
+            None
+        }
+
+        fn put(&mut self, _: cache::Id, _: u64, _: &[u8], _: gix_object::Kind, _: usize) {
+            self.stored = true;
+        }
+    }
+
+    fn seed(pack: &data::File<impl gix_pack::FileData>, append: bool) -> gix_testtools::TestResult<SeededBase> {
+        let entry = pack.entry(3009)?;
+        let offset = entry.data_offset;
+        let mut data = Vec::new();
+        let outcome = pack.decode_entry(
+            entry,
+            &mut data,
+            &mut Default::default(),
+            &|_, _| Ok(None),
+            &mut cache::Never,
+        )?;
+        Ok(SeededBase {
+            offset,
+            data,
+            compressed: outcome.compressed_size,
+            append,
+            stored: false,
+        })
+    }
+
+    #[test]
+    fn borrowed_cached_base_avoids_a_second_full_object_buffer() -> gix_testtools::TestResult {
+        // Native verify-pack identifies the one-link base at 3009 and its
+        // siblings at 3033 and 3094. Native cat-file reports an 847-byte base.
+        // A 1024-byte cap fits either base or result,
+        // but not the original decoder's two full-size working buffers.
+        for (borrow_cached_base, append_output, limit) in [
+            (false, false, 1024),
+            (true, false, 0),
+            (true, false, 846),
+            (true, false, 847),
+            (true, false, 1024),
+            (true, true, 0),
+            (true, true, 846),
+            (true, true, 847),
+            (true, true, 1024),
+        ] {
+            for (offset, expected_id) in [
+                (3033, "b8aa61be84b78d7fcff788e8d844406cc97132bf"),
+                (3094, "56e9f55deff1ffc20cf0cc66b866cba6b6886577"),
+            ] {
+                let pack = pack_at(SMALL_PACK);
+                let base = seed(&pack, append_output)?;
+                let mut inflate = Default::default();
+                assert_eq!(
+                    gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, &base.data)?,
+                    gix_hash::ObjectId::from_hex(b"e0dc2c78d3bd3d14d20906ad7905a32f0f0918a8")?,
+                    "the unlimited decode must seed the native shared base"
+                );
+
+                assert_eq!(base.data.len(), 847, "the seeded base has the native expanded size");
+                let mut cache: Box<dyn DecodeEntry> = if borrow_cached_base {
+                    Box::new(base)
+                } else {
+                    Box::new(cache::Never)
+                };
+                let pack = pack.with_decode_limits(DecodeLimits {
+                    max_decode_workspace_bytes: Some(limit as u64),
+                    ..Default::default()
+                });
+                let mut buffer = Vec::new();
+                let result = pack.decode_entry(
+                    pack.entry(offset)?,
+                    &mut buffer,
+                    &mut inflate,
+                    &|_, _| Ok(None),
+                    &mut cache,
+                );
+                if !borrow_cached_base || limit < 847 {
+                    let err = result.expect_err("the decoder enforces both base-size and working-buffer caps");
+                    assert_eq!(
+                        err.classify().find_map(|classification| match classification.class() {
+                            gix_error::Class::ResourceExhaustion(kind) => Some(kind),
+                            _ => None,
+                        }),
+                        Some(gix_error::ResourceExhaustionKind::AllocationLimit)
+                    );
+                    continue;
+                }
+                let outcome = result?;
+                assert_eq!(outcome.num_deltas, 1, "the cached base cuts both sibling chains short");
+                assert_eq!(outcome.kind, gix_object::Kind::Blob);
+                assert!(
+                    buffer.capacity() <= limit,
+                    "the decoder respects the configured allocation cap"
+                );
+                assert_eq!(
+                    gix_object::compute_hash(gix_hash::Kind::Sha1, outcome.kind, &buffer)?,
+                    gix_hash::ObjectId::from_hex(expected_id.as_bytes())?,
+                    "borrowing the base must retain the native object identity"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_cached_base_rejects_corruption_before_caching_the_result() -> gix_testtools::TestResult {
+        let native = pack_at(SMALL_PACK);
+        let entry = native.entry(3033)?;
+        let mut original_delta = vec![0; entry.decompressed_size as usize];
+        native.decompress_entry(&entry, &mut Default::default(), &mut original_delta)?;
+
+        for (scenario, append_output) in [
+            "short-stream",
+            "long-stream",
+            "wrong-base",
+            "truncated-copy",
+            "combined-cap",
+            "missing-base-size",
+            "missing-result-size",
+        ]
+        .into_iter()
+        .flat_map(|scenario| [false, true].map(move |append_output| (scenario, append_output)))
+        {
+            let mut delta = original_delta.clone();
+            let mut declared_size = delta.len() as u64;
+            let mut limit = 1024;
+            let expected_message = match scenario {
+                "short-stream" => {
+                    declared_size += 1;
+                    "decompressed size does not match entry header"
+                }
+                "long-stream" => {
+                    declared_size -= 1;
+                    "decompressed size does not match entry header"
+                }
+                "wrong-base" => {
+                    delta[0] ^= 1;
+                    "delta base size does not match base object size"
+                }
+                "truncated-copy" => {
+                    delta.pop();
+                    declared_size -= 1;
+                    "delta copy instruction is truncated"
+                }
+                "combined-cap" => {
+                    // The native base is 847 bytes. Declaring an equally large
+                    // result fits individually, but result + instructions do not.
+                    delta.copy_within(..2, 2);
+                    limit = 847;
+                    "Decode workspace size exceeds the configured limit"
+                }
+                "missing-base-size" => {
+                    delta.clear();
+                    declared_size = 0;
+                    "delta header size is truncated"
+                }
+                "missing-result-size" => {
+                    delta.truncate(2);
+                    declared_size = 2;
+                    "delta header size is truncated"
+                }
+                _ => unreachable!("all scenarios are enumerated above"),
+            };
+            let damaged = pack_with_replaced_sibling_delta(&delta, declared_size)?;
+            let mut cache = seed(&damaged, append_output)?;
+            let mut inflate = Default::default();
+            let damaged = damaged.with_decode_limits(DecodeLimits {
+                max_decode_workspace_bytes: Some(limit as u64),
+                ..Default::default()
+            });
+            let mut result = vec![0xa5; limit];
+            let err = damaged
+                .decode_entry(
+                    damaged.entry(3033)?,
+                    &mut result,
+                    &mut inflate,
+                    &|_, _| Ok(None),
+                    &mut cache,
+                )
+                .expect_err("malformed deltas must not produce a cached object");
+            assert!(err.to_string().contains(expected_message), "{scenario}: {err}");
+            assert!(
+                result.capacity() <= limit,
+                "{scenario}: no allocation may bypass the cap"
+            );
+            if scenario == "combined-cap" {
+                assert!(err.classify().any(|classification| classification.class()
+                    == gix_error::Class::ResourceExhaustion(gix_error::ResourceExhaustionKind::AllocationLimit)));
+            } else {
+                assert!(
+                    err.is_corrupted(),
+                    "{scenario}: the malformed delta remains classified as corruption"
+                );
+            }
+
+            assert!(
+                !cache.stored,
+                "{scenario}: a malformed result must never reach the cache"
+            );
+            let clean = data::File::from_data(
+                std::fs::read(fixture_path(SMALL_PACK))?,
+                "borrowed-base-validation.pack".into(),
+                gix_hash::Kind::Sha1,
+            )?
+            .with_decode_limits(DecodeLimits {
+                max_decode_workspace_bytes: Some(1024),
+                ..Default::default()
+            });
+            let outcome = clean.decode_entry(
+                clean.entry(3033)?,
+                &mut result,
+                &mut inflate,
+                &|_, _| Ok(None),
+                &mut cache,
+            )?;
+            assert!(cache.stored, "a valid result is stored");
+            assert_eq!(
+                outcome.num_deltas, 1,
+                "{scenario}: the cached base is still usable after failure"
+            );
+            assert_eq!(
+                gix_object::compute_hash(gix_hash::Kind::Sha1, outcome.kind, &result)?,
+                gix_hash::ObjectId::from_hex(b"b8aa61be84b78d7fcff788e8d844406cc97132bf")?,
+                "{scenario}: the same cache remains usable for a valid native object"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reused_buffers_preserve_native_siblings_and_weighted_lru_boundaries() -> gix_testtools::TestResult {
+        let base_id = "e0dc2c78d3bd3d14d20906ad7905a32f0f0918a8";
+        let left_id = "b8aa61be84b78d7fcff788e8d844406cc97132bf";
+        let right_id = "56e9f55deff1ffc20cf0cc66b866cba6b6886577";
+        // Native expanded sizes are base=847, left=173 and right=302.
+        // Base + right + two key weights fit at 1151 bytes, but not 1150.
+        for limit in [1150, 1151] {
+            let pack = pack_at(SMALL_PACK);
+            let mut cache = cache::lru::MemoryCappedHashmap::new(limit);
+            // Every miss now caches intermediates. At 1150 bytes the right sibling
+            // evicts the base again; decoding the left sibling has to rebuild it.
+            let deltas = if limit == 1150 { [2, 1, 2] } else { [1, 1, 1] };
+            let mut buffer = Vec::new();
+            let mut inflate = Default::default();
+            for (offset, expected_id, expected_deltas) in [
+                (3009, base_id, 1),
+                (3033, left_id, 1),
+                (3094, right_id, 1),
+                (3033, left_id, deltas[0]),
+                (3094, right_id, deltas[1]),
+                (3033, left_id, deltas[2]),
+            ] {
+                let outcome = pack.decode_entry(
+                    pack.entry(offset)?,
+                    &mut buffer,
+                    &mut inflate,
+                    &|_, _| Ok(None),
+                    &mut cache,
+                )?;
+                assert_eq!(outcome.kind, gix_object::Kind::Blob);
+                assert_eq!(
+                    outcome.num_deltas, expected_deltas,
+                    "buffer reuse must preserve weighted-LRU residency at the key-plus-data boundary"
+                );
+                assert_eq!(
+                    gix_object::compute_hash(gix_hash::Kind::Sha1, outcome.kind, &buffer)?,
+                    gix_hash::ObjectId::from_hex(expected_id.as_bytes())?,
+                    "eviction and buffer reuse must retain the native sibling object identities"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn pack_with_replaced_sibling_delta(
+        delta: &[u8],
+        declared_size: u64,
+    ) -> gix_testtools::TestResult<data::File<Vec<u8>>> {
+        use std::io::Write;
+
+        let native = pack_at(SMALL_PACK);
+        let entry = native.entry(3033)?;
+        let mut original = vec![0; entry.decompressed_size as usize];
+        let compressed_size = native.decompress_entry(&entry, &mut Default::default(), &mut original)?;
+        let mut replacement = Vec::new();
+        entry.header.write_to(declared_size, &mut replacement)?;
+        let mut deflate = gix_zlib::stream::deflate::Write::new(replacement, gix_zlib::Compression::BEST_SPEED);
+        deflate.write_all(delta)?;
+        deflate.flush()?;
+        let mut bytes = std::fs::read(fixture_path(SMALL_PACK))?;
+        bytes.splice(3033..entry.data_offset as usize + compressed_size, deflate.into_inner());
+        Ok(data::File::from_data(
+            bytes,
+            "borrowed-base-validation.pack".into(),
+            gix_hash::Kind::Sha1,
+        )?)
     }
 
     fn decode_entry_at_offset(offset: u64) -> Vec<u8> {

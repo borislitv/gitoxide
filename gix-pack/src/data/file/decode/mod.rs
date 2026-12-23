@@ -7,6 +7,16 @@ pub mod entry;
 ///
 pub mod header;
 
+/// Per-job limits for controlled delta-chain decoding. The file's workspace
+/// limit must additionally be set to bound object and combined work buffers.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Maximum number of delta instruction streams traversed for one object.
+    pub max_delta_depth: usize,
+    /// Maximum total uncompressed delta instruction bytes in one chain.
+    pub max_delta_bytes: u64,
+}
+
 /// Convert a declared size to the host's buffer size type without truncation.
 pub(crate) fn decoded_size(size: u64) -> Result<usize> {
     usize::try_from(size).or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))

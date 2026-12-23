@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use gix_error::Result;
 use smallvec::SmallVec;
 
@@ -26,10 +28,10 @@ pub enum ResolvedBase {
 #[derive(Debug)]
 struct Delta {
     decompressed_size: usize,
+    compressed_size: usize,
     data_offset: data::Offset,
     header_size: usize,
     result_size: usize,
-    compressed_size: usize,
 }
 
 /// Additional information and statistics about a successfully decoded object produced by [`File::decode_entry()`].
@@ -72,6 +74,98 @@ impl Outcome {
             object_size: entry.decompressed_size,
         }
     }
+}
+
+enum Decoder<'a> {
+    Standard(&'a mut gix_zlib::Inflate),
+    Controlled {
+        inflate: &'a mut gix_zlib::Decompress,
+        check: &'a dyn Fn() -> Result,
+        limits: super::Limits,
+        workspace: usize,
+        budget: Option<&'a dyn crate::memory::Budget>,
+    },
+}
+
+impl<'a> Decoder<'a> {
+    fn check(&self) -> &'a dyn Fn() -> Result {
+        match self {
+            Self::Standard(_) => &|| Ok(()),
+            Self::Controlled { check, .. } => *check,
+        }
+    }
+
+    fn decompress(&mut self, input: &[u8], out: &mut [u8]) -> Result<usize> {
+        match self {
+            Self::Standard(inflate) => decompress_into_slice(input, inflate, out),
+            Self::Controlled { inflate, check, .. } => {
+                let (_, consumed, _) = inflate.once_controlled(input, out, *check)?;
+                Ok(consumed)
+            }
+        }
+    }
+
+    fn resize(&self, out: &mut Vec<u8>, len: usize) -> Result {
+        match self {
+            Self::Standard(_) => try_resize(out, len),
+            Self::Controlled { check, .. } => {
+                check()?;
+                reserve(out, len)?;
+                out.truncate(len);
+                while out.len() < len {
+                    check()?;
+                    out.resize(len.min(out.len() + 32 * 1024), 0);
+                }
+                check()
+            }
+        }
+    }
+
+    fn copy_within(&self, out: &mut [u8], source: Range<usize>, destination: usize) -> Result {
+        match self {
+            Self::Standard(_) => {
+                out.copy_within(source, destination);
+                Ok(())
+            }
+            Self::Controlled { check, .. } => copy_within_controlled(out, source, destination, *check),
+        }
+    }
+
+    fn get(
+        &self,
+        cache: &mut dyn cache::DecodeEntry,
+        id: cache::Id,
+        offset: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<(gix_object::Kind, usize)>> {
+        match self {
+            Self::Standard(_) => Ok(cache.get(id, offset, out)),
+            Self::Controlled { check, workspace, .. } => cache.get_controlled(id, offset, out, *workspace, *check),
+        }
+    }
+
+    fn put(
+        &self,
+        cache: &mut dyn cache::DecodeEntry,
+        id: cache::Id,
+        offset: u64,
+        data: &[u8],
+        kind: gix_object::Kind,
+        compressed: usize,
+    ) -> Result {
+        match self {
+            Self::Standard(_) => {
+                cache.put(id, offset, data, kind, compressed);
+                Ok(())
+            }
+            Self::Controlled { check, .. } => cache.put_controlled(id, offset, data, kind, compressed, *check),
+        }
+    }
+}
+
+fn reserve(out: &mut Vec<u8>, len: usize) -> Result {
+    out.try_reserve_exact(len.saturating_sub(out.len()))
+        .or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))
 }
 
 /// Decompression of objects
@@ -176,16 +270,129 @@ where
         resolve: &dyn Fn(&gix_hash::oid, &mut Vec<u8>) -> Result<Option<ResolvedBase>>,
         delta_cache: &mut dyn cache::DecodeEntry,
     ) -> Result<Outcome> {
-        use crate::data::entry::Header::*;
-        match entry.header {
-            Tree | Blob | Commit | Tag => self.decompress_entry_into(&entry, inflate, out).map(|consumed_input| {
-                Outcome::from_object_entry(
-                    entry.header.as_kind().expect("a non-delta entry"),
-                    &entry,
-                    consumed_input,
-                )
-            }),
-            OfsDelta { .. } | RefDelta { .. } => self.resolve_deltas(entry, resolve, inflate, out, delta_cache),
+        self.decode_entry_impl(entry, out, &mut Decoder::Standard(inflate), resolve, delta_cache)
+    }
+
+    /// Decode with request-local cancellation and bounded inflate, delta and cache
+    /// copies. Resolver implementations must check the same request and bound their
+    /// own work. On any error `out` is cleared, never a successful partial object.
+    /// Set an explicit [`data::DecodeLimits::max_decode_workspace_bytes`]. Callers own aggregate memory admission.
+    #[expect(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)] // Preserve the legacy decoder arguments and make request control explicit.
+    pub fn decode_entry_controlled(
+        &self,
+        entry: data::Entry,
+        out: &mut Vec<u8>,
+        inflate: &mut gix_zlib::Decompress,
+        resolve: &dyn Fn(&gix_hash::oid, &mut Vec<u8>) -> Result<Option<ResolvedBase>>,
+        delta_cache: &mut dyn cache::DecodeEntry,
+        limits: super::Limits,
+        check: &dyn Fn() -> Result,
+    ) -> Result<Outcome> {
+        let result = self.controlled_workspace().and_then(|workspace| {
+            let mut decoder = Decoder::Controlled {
+                inflate,
+                check,
+                limits,
+                workspace,
+                budget: None,
+            };
+            let outcome = self.decode_entry_impl(entry, out, &mut decoder, resolve, delta_cache)?;
+            check()?;
+            Ok(outcome)
+        });
+        if result.is_err() {
+            out.clear();
+        }
+        result
+    }
+
+    fn controlled_workspace(&self) -> Result<usize> {
+        let size = self
+            .decode_limits
+            .max_decode_workspace_bytes
+            .ok_or_raise(|| validation("Controlled pack decoding requires an explicit workspace limit"))?;
+        super::decoded_size(size)
+    }
+
+    /// Decode into admitted fixed-capacity workspace with no cache. The resolver
+    /// receives a bounded slice, never a growable Vec; return base and written length
+    /// (zero for an in-pack base). Output and delta-chain metadata use the same budget.
+    /// Its own storage and I/O remain caller-owned. Native inflate workspace must
+    /// already be admitted by the owner of `inflate` (see admitted ingestion).
+    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::type_complexity)]
+    pub fn decode_entry_admitted(
+        &self,
+        entry: data::Entry,
+        out: &mut crate::memory::Buffer<'_, u8>,
+        inflate: &mut gix_zlib::Decompress,
+        resolve: &dyn Fn(&gix_hash::oid, &mut [u8]) -> Result<Option<(ResolvedBase, usize)>>,
+        limits: super::Limits,
+        check: &dyn Fn() -> Result,
+    ) -> Result<Outcome> {
+        out.truncate(0);
+        check()?;
+        let limit = self.controlled_workspace()?;
+        out.reserve(limit)?;
+        let mut decoder = Decoder::Controlled {
+            inflate,
+            check,
+            limits,
+            workspace: limit,
+            budget: Some(out.budget()),
+        };
+        let resolver = |id: &gix_hash::oid, bytes: &mut Vec<u8>| {
+            // Capacity was admitted before entry decoding. Never grow it here.
+            bytes.truncate(limit);
+            while bytes.len() < limit {
+                check()?;
+                bytes.resize(limit.min(bytes.len() + 32 * 1024), 0);
+            }
+            match resolve(id, bytes.as_mut_slice())? {
+                Some((base, len)) if len <= limit => {
+                    bytes.truncate(len);
+                    Ok(Some(base))
+                }
+                Some(_) => Err(validation("Resolved base exceeds admitted workspace").into()),
+                None => {
+                    bytes.clear();
+                    Ok(None)
+                }
+            }
+        };
+        let result = self
+            .decode_entry_impl(entry, &mut out.data, &mut decoder, &resolver, &mut cache::Never)
+            .and_then(|outcome| {
+                check()?;
+                Ok(outcome)
+            });
+        if result.is_err() {
+            out.truncate(0);
+        }
+        result
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn decode_entry_impl(
+        &self,
+        entry: data::Entry,
+        out: &mut Vec<u8>,
+        decoder: &mut Decoder<'_>,
+        resolve: &dyn Fn(&gix_hash::oid, &mut Vec<u8>) -> Result<Option<ResolvedBase>>,
+        delta_cache: &mut dyn cache::DecodeEntry,
+    ) -> Result<Outcome> {
+        let check = decoder.check();
+        check()?;
+        if let Some(kind) = entry.header.as_kind() {
+            let size = self.decode_limits.entry_size(&entry)?;
+            self.decode_limits.workspace_size(&[size])?;
+            let input = self.entry_data(entry.data_offset)?;
+            decoder.resize(out, size)?;
+            let consumed = decoder.decompress(input, out)?;
+            Ok(Outcome::from_object_entry(kind, &entry, consumed))
+        } else {
+            self.resolve_deltas(entry, resolve, decoder, out, delta_cache)
         }
     }
 
@@ -197,23 +404,59 @@ where
         &self,
         last: data::Entry,
         resolve: &dyn Fn(&gix_hash::oid, &mut Vec<u8>) -> Result<Option<ResolvedBase>>,
-        inflate: &mut gix_zlib::Inflate,
+        decoder: &mut Decoder<'_>,
         out: &mut Vec<u8>,
         cache: &mut dyn cache::DecodeEntry,
     ) -> Result<Outcome> {
-        // all deltas, from the one that produces the desired object (first) to the oldest at the end of the chain
-        let mut chain = SmallVec::<[Delta; 10]>::default();
+        let check = decoder.check();
+        // Drop spilled chain storage before releasing its admission. The depth
+        // check below prevents any growth beyond the admitted capacity.
+        let _chain_reservation;
+        let mut chain = SmallVec::<[Delta; 10]>::new();
+        if let Decoder::Controlled {
+            budget: Some(budget),
+            limits,
+            workspace,
+            ..
+        } = decoder
+        {
+            let depth = limits.max_delta_depth.min(*workspace / std::mem::size_of::<Delta>());
+            if depth > chain.capacity() {
+                let mut storage = crate::memory::Buffer::new(*budget);
+                storage.reserve(depth)?;
+                let (storage, reservation) = storage.into_parts();
+                _chain_reservation = reservation;
+                chain = SmallVec::from_vec(storage);
+            }
+        }
         let first_entry = last.clone();
         let mut cursor = last;
         let mut cycle = super::DeltaCycle::new(cursor.data_offset);
         let mut resolved_base = None;
 
         // Find the first full base, either an undeltified object in the pack or a reference to another object.
+        let mut instruction_bytes = 0usize;
+        let append = cache.append_output();
         loop {
+            check()?;
             let decompressed_size = self.decode_limits.entry_size(&cursor)?;
-            if let Some(cache_id) = self.cache_id
-                && let Some((kind, packed_size)) = cache.get(cache_id, cursor.data_offset, out)
+            if chain.len() == 1
+                && let Some(cache_id) = self.cache_id
+                && let Some((kind, base, _)) = cache.get_borrowed(cache_id, cursor.data_offset)
             {
+                self.decode_limits.check_workspace_size(base.len() as u64)?;
+                let compressed = self.apply_borrowed(&first_entry, base, decoder, out, append)?;
+                decoder.put(cache, cache_id, first_entry.data_offset, out, kind, compressed)?;
+                return Ok(Outcome {
+                    num_deltas: 1,
+                    object_size: out.len() as u64,
+                    ..Outcome::from_object_entry(kind, &first_entry, compressed)
+                });
+            }
+            if let Some(cache_id) = self.cache_id
+                && let Some((kind, packed_size)) = decoder.get(cache, cache_id, cursor.data_offset, out)?
+            {
+                self.decode_limits.check_workspace_size(out.len() as u64)?;
                 if chain.is_empty() {
                     return Ok(Outcome {
                         object_size: out.len() as u64,
@@ -226,16 +469,45 @@ where
             if !cursor.header.is_delta() {
                 break;
             }
-            chain
-                .try_reserve(1)
-                .map_err(|_| allocation_error(ResourceExhaustionKind::AllocationFailure))
-                .or_error()?;
+            instruction_bytes = instruction_bytes
+                .checked_add(decompressed_size)
+                .ok_or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))?;
+            if let Decoder::Controlled {
+                limits,
+                workspace,
+                budget,
+                ..
+            } = decoder
+            {
+                if chain.len() >= limits.max_delta_depth
+                    || instruction_bytes as u64 > limits.max_delta_bytes
+                    || instruction_bytes > *workspace
+                {
+                    bail!(allocation_error(ResourceExhaustionKind::AllocationLimit));
+                }
+                if chain.len() == chain.capacity() {
+                    let max = *workspace / std::mem::size_of::<Delta>();
+                    if budget.is_some() || chain.len() >= max {
+                        bail!(allocation_error(ResourceExhaustionKind::AllocationLimit));
+                    }
+                    let capacity = chain.len().saturating_mul(2).min(max).min(limits.max_delta_depth);
+                    chain
+                        .try_reserve_exact(capacity - chain.len())
+                        .map_err(|_| allocation_error(ResourceExhaustionKind::AllocationFailure))
+                        .or_error()?;
+                }
+            } else {
+                chain
+                    .try_reserve(1)
+                    .map_err(|_| allocation_error(ResourceExhaustionKind::AllocationFailure))
+                    .or_error()?;
+            }
             chain.push(Delta {
                 decompressed_size,
+                compressed_size: 0,
                 data_offset: cursor.data_offset,
                 header_size: 0,
                 result_size: 0,
-                compressed_size: 0,
             });
             use crate::data::entry::Header;
             cursor = match cursor.header {
@@ -258,6 +530,7 @@ where
                 },
                 _ => unreachable!("cursor.is_delta() only allows deltas here"),
             };
+            check()?;
             cycle.check(cursor.data_offset)?;
         }
 
@@ -272,7 +545,15 @@ where
             }
             None => (cursor.header.as_kind().expect("a non-delta base entry"), Some(&cursor)),
         };
-        let consumed_input = self.apply_deltas(&mut chain, base_entry, inflate, out, cache, object_kind)?;
+        let consumed_input = self.apply_deltas(
+            &mut chain,
+            instruction_bytes,
+            base_entry,
+            decoder,
+            out,
+            cache,
+            object_kind,
+        )?;
         Ok(Outcome {
             kind: object_kind,
             // A cache hit can cut the chain short. Disable the cache to get the full count.
@@ -281,6 +562,42 @@ where
             compressed_size: consumed_input,
             object_size: out.len() as u64,
         })
+    }
+
+    /// Borrowing a cached base needs only the delta payload and one output slot.
+    fn apply_borrowed(
+        &self,
+        entry: &data::Entry,
+        base: &[u8],
+        decoder: &mut Decoder<'_>,
+        out: &mut Vec<u8>,
+        append: bool,
+    ) -> Result<usize> {
+        let check = decoder.check();
+        let input = self.entry_data(entry.data_offset)?;
+        let size = self.decode_limits.entry_size(entry)?;
+        self.decode_limits.workspace_size(&[size])?;
+        if append {
+            let mut payload = Vec::new();
+            decoder.resize(&mut payload, size)?;
+            let consumed = decoder.decompress(input, &mut payload)?;
+            let (result, instructions) = delta::instructions(&payload, base.len())?;
+            self.decode_limits.workspace_size(&[result, size])?;
+            reserve(out, result)?;
+            delta::apply_to_vec_controlled(base, out, instructions, result, check)?;
+            Ok(consumed)
+        } else {
+            decoder.resize(out, size)?;
+            let consumed = decoder.decompress(input, out)?;
+            let (result, instructions) = delta::instructions(out, base.len())?;
+            let start = size - instructions.len();
+            decoder.resize(out, self.decode_limits.workspace_size(&[result, size])?)?;
+            decoder.copy_within(out, start..size, result + start)?;
+            let (output, payload) = out.split_at_mut(result);
+            delta::apply_controlled(base, output, &payload[start..], check)?;
+            out.truncate(result);
+            Ok(consumed)
+        }
     }
 
     /// Reconstruct the requested object in `out` and return the compressed bytes consumed by its delta stream.
@@ -312,37 +629,36 @@ where
     ///
     /// Apply deltas from oldest to newest, alternating slots. Only an odd number of applied deltas
     /// needs a final object copy from back to front before truncating `out` to the result length.
+    #[allow(clippy::too_many_arguments)]
     fn apply_deltas(
         &self,
         chain: &mut [Delta],
+        instructions_size: usize,
         base_entry: Option<&data::Entry>,
-        inflate: &mut gix_zlib::Inflate,
+        decoder: &mut Decoder<'_>,
         out: &mut Vec<u8>,
         cache: &mut dyn cache::DecodeEntry,
         kind: gix_object::Kind,
     ) -> Result<usize> {
         let limits = self.decode_limits;
+        let check = decoder.check();
         let (base_size, staging_start) = match base_entry {
             Some(entry) => (limits.entry_size(entry)?, 0),
             None => (out.len(), out.len()),
         };
-        let instructions_size = chain
-            .iter()
-            .try_fold(0usize, |sum, delta| sum.checked_add(delta.decompressed_size))
-            .ok_or_raise(|| allocation_error(ResourceExhaustionKind::AllocationFailure))?;
 
         // Stage the instructions after any cached or external base. Even before reading their result sizes,
         // we know the final arena needs at least two base-sized slots and all of the instructions.
         limits.workspace_size(&[base_size, base_size, instructions_size])?;
         let staging_end = staging_start + instructions_size;
-        try_resize(out, staging_end)?;
+        decoder.resize(out, staging_end)?;
         let mut staged = &mut out[staging_start..staging_end];
         let mut expected_base_size = base_size;
         let mut slot_size = base_size;
         let mut consumed = 0;
         for delta in chain.iter_mut().rev() {
             let (payload, rest) = staged.split_at_mut(delta.decompressed_size);
-            consumed = decompress_into_slice(self.entry_data(delta.data_offset)?, inflate, payload)?;
+            consumed = decoder.decompress(self.entry_data(delta.data_offset)?, payload)?;
             delta.compressed_size = consumed;
             let (result_size, commands) = delta::instructions(payload, expected_base_size)?;
             delta.header_size = payload.len() - commands.len();
@@ -356,13 +672,13 @@ where
         // the way before filling the base slot, then alternate the slots for each successive result.
         let workspace_size = limits.workspace_size(&[slot_size, slot_size, instructions_size])?;
         let slots_end = workspace_size - instructions_size;
-        try_resize(out, workspace_size)?;
-        out.copy_within(staging_start..staging_end, slots_end);
+        decoder.resize(out, workspace_size)?;
+        decoder.copy_within(out, staging_start..staging_end, slots_end)?;
         if let Some(entry) = base_entry {
             let base = &mut out[..base_size];
-            let compressed_size = decompress_into_slice(self.entry_data(entry.data_offset)?, inflate, base)?;
+            let compressed_size = decoder.decompress(self.entry_data(entry.data_offset)?, base)?;
             if let Some(cache_id) = self.cache_id {
-                cache.put(cache_id, entry.data_offset, base, kind, compressed_size);
+                decoder.put(cache, cache_id, entry.data_offset, base, kind, compressed_size)?;
             }
         }
         let (slots, instructions) = out.split_at_mut(slots_end);
@@ -371,30 +687,57 @@ where
         let mut size = base_size;
         for delta in chain.iter().rev() {
             let (payload, rest) = instructions.split_at(delta.decompressed_size);
-            delta::apply(
-                &src[..size],
-                &mut dst[..delta.result_size],
-                &payload[delta.header_size..],
-            )?;
+            let target = &mut dst[..delta.result_size];
+            let commands = &payload[delta.header_size..];
+            match decoder {
+                Decoder::Standard(_) => delta::apply(&src[..size], target, commands)?,
+                Decoder::Controlled { .. } => delta::apply_controlled(&src[..size], target, commands, check)?,
+            }
             if let Some(cache_id) = self.cache_id {
-                cache.put(
+                decoder.put(
+                    cache,
                     cache_id,
                     delta.data_offset,
                     &dst[..delta.result_size],
                     kind,
                     delta.compressed_size,
-                );
+                )?;
             }
             std::mem::swap(&mut src, &mut dst);
             size = delta.result_size;
             instructions = rest;
         }
         if chain.len() % 2 == 1 {
-            out.copy_within(slot_size..slot_size + size, 0);
+            decoder.copy_within(out, slot_size..slot_size + size, 0)?;
         }
         out.truncate(size);
         Ok(consumed)
     }
+}
+
+fn copy_within_controlled(
+    out: &mut [u8],
+    source: Range<usize>,
+    destination: usize,
+    check: &dyn Fn() -> Result,
+) -> Result {
+    let len = source.len();
+    if destination > source.start {
+        let mut end = len;
+        while end != 0 {
+            check()?;
+            let start = end.saturating_sub(32 * 1024);
+            out.copy_within(source.start + start..source.start + end, destination + start);
+            end = start;
+        }
+    } else {
+        for start in (0..len).step_by(32 * 1024) {
+            check()?;
+            let end = len.min(start + 32 * 1024);
+            out.copy_within(source.start + start..source.start + end, destination + start);
+        }
+    }
+    check()
 }
 
 #[cfg(test)]

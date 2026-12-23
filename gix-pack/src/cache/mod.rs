@@ -27,6 +27,59 @@ impl Id {
 ///
 /// It is used to speed up [pack traversals][crate::index::File::traverse()].
 pub trait DecodeEntry {
+    /// Fetch with bounded copy checks. Unsupported caches safely behave as misses,
+    /// rather than invoking an uninterruptible legacy implementation.
+    fn get_controlled(
+        &mut self,
+        pack_id: Id,
+        offset: u64,
+        out: &mut Vec<u8>,
+        limit: usize,
+        check: &dyn Fn() -> gix_error::Result,
+    ) -> gix_error::Result<Option<(Kind, usize)>> {
+        use gix_error::{ResultExt, allocation_failure, allocation_limit, bail};
+
+        check()?;
+        let Some((kind, data, compressed)) = self.get_borrowed(pack_id, offset) else {
+            return Ok(None);
+        };
+        if data.len() > limit {
+            bail!(allocation_limit("Cached object exceeds decode workspace"));
+        }
+        out.clear();
+        out.try_reserve_exact(data.len())
+            .or_raise(|| allocation_failure("Could not reserve cached object"))?;
+        for chunk in data.chunks(32 * 1024) {
+            check()?;
+            out.extend_from_slice(chunk);
+        }
+        check()?;
+        Ok(Some((kind, compressed)))
+    }
+
+    /// Store with bounded copy checks. Unsupported caches skip the optional store.
+    fn put_controlled(
+        &mut self,
+        _pack_id: Id,
+        _offset: u64,
+        _data: &[u8],
+        _kind: Kind,
+        _compressed_size: usize,
+        check: &dyn Fn() -> gix_error::Result,
+    ) -> gix_error::Result {
+        check()
+    }
+
+    /// Whether single-delta decoding should append validated chunks instead of zero-initializing the result.
+    fn append_output(&self) -> bool {
+        false
+    }
+    /// Borrow kind, decoded bytes and compressed stream length without copying into an output buffer.
+    ///
+    /// Implementations that do not support borrowing return `None`, allowing callers to fall back to [`Self::get()`].
+    fn get_borrowed(&mut self, _pack_id: Id, _offset: u64) -> Option<(Kind, &[u8], usize)> {
+        None
+    }
     /// Store a fully decoded object at `offset` of `kind` with `compressed_size` and `data` in the cache.
     ///
     /// It is up to the cache implementation whether that actually happens or not.
@@ -48,6 +101,37 @@ impl DecodeEntry for Never {
 }
 
 impl<T: DecodeEntry + ?Sized> DecodeEntry for Box<T> {
+    fn get_controlled(
+        &mut self,
+        pack_id: Id,
+        offset: u64,
+        out: &mut Vec<u8>,
+        limit: usize,
+        check: &dyn Fn() -> gix_error::Result,
+    ) -> gix_error::Result<Option<(Kind, usize)>> {
+        (**self).get_controlled(pack_id, offset, out, limit, check)
+    }
+
+    fn put_controlled(
+        &mut self,
+        pack_id: Id,
+        offset: u64,
+        data: &[u8],
+        kind: Kind,
+        compressed_size: usize,
+        check: &dyn Fn() -> gix_error::Result,
+    ) -> gix_error::Result {
+        (**self).put_controlled(pack_id, offset, data, kind, compressed_size, check)
+    }
+
+    fn append_output(&self) -> bool {
+        (**self).append_output()
+    }
+
+    fn get_borrowed(&mut self, pack_id: Id, offset: u64) -> Option<(Kind, &[u8], usize)> {
+        self.deref_mut().get_borrowed(pack_id, offset)
+    }
+
     fn put(&mut self, pack_id: Id, offset: u64, data: &[u8], kind: Kind, compressed_size: usize) {
         self.deref_mut().put(pack_id, offset, data, kind, compressed_size);
     }

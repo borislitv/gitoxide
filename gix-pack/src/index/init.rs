@@ -81,6 +81,21 @@ where
             object_hash,
         })
     }
+
+    /// Open caller-owned index bytes and validate all offset references before returning.
+    /// Unlike [`Self::from_data()`], this scans the offset table and polls `check` during that scan.
+    pub fn from_data_controlled(
+        data: T,
+        path: PathBuf,
+        object_hash: gix_hash::Kind,
+        check: &dyn Fn() -> Result,
+    ) -> Result<Self> {
+        check()?;
+        let file = Self::from_data(data, path, object_hash)?;
+        file.verify_offsets_controlled(check)?;
+        check()?;
+        Ok(file)
+    }
 }
 
 fn read_fan(d: &[u8]) -> ([u32; FAN_LEN], usize) {

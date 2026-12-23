@@ -23,6 +23,15 @@ mod types;
 use types::{LockWriter, PassThrough, SharedTempFile};
 pub use types::{Options, Outcome};
 
+#[cfg(feature = "generate")]
+mod controlled;
+#[cfg(feature = "generate")]
+pub use controlled::{Options as ControlledOptions, Outcome as ControlledOutcome};
+#[cfg(feature = "generate")]
+mod admitted;
+#[cfg(feature = "generate")]
+pub use admitted::Outcome as AdmittedOutcome;
+
 /// The progress ids used in [`write_to_directory()`][crate::Bundle::write_to_directory()].
 ///
 /// Use this information to selectively extract the progress of interest in case the parent application has custom visualization.
