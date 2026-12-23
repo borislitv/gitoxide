@@ -34,23 +34,24 @@ fn unmatched_tokens_use_bounded_batches_instead_of_per_token_checks() {
 }
 
 fn frequent_line_input(tag: &str, following: usize) -> String {
+    use std::fmt::Write;
     let mut out = format!("first {tag}\n");
     for i in 0..8 {
-        out.push_str(&format!("shared {i}\n\n"));
+        writeln!(out, "shared {i}\n").unwrap();
     }
     out.push_str("anchor above\n");
     for i in 0..3 {
-        out.push_str(&format!("{tag} preceding {i}\n"));
+        writeln!(out, "{tag} preceding {i}").unwrap();
     }
     out.push('\n');
     for i in 0..following {
-        out.push_str(&format!("{tag} following {i}\n"));
+        writeln!(out, "{tag} following {i}").unwrap();
     }
     out.push_str("anchor below\n");
     for i in 8..16 {
-        out.push_str(&format!("shared {i}\n\n"));
+        writeln!(out, "shared {i}\n").unwrap();
     }
-    out.push_str(&format!("last {tag}\n"));
+    writeln!(out, "last {tag}").unwrap();
     out
 }
 
