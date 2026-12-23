@@ -1,6 +1,7 @@
 // Modified for gitoxide from the upstream imara-diff crate.
 // Upstream source: git cat-file -p 32d1e45d3df061e6ccba6db7fdce92db29e345d8:src/histogram/lcs.rs
 
+use crate::control::{Cancelled, Check, Stage, poll};
 use crate::histogram::{Block, Histogram, MAX_CHAIN_LEN, MAX_SEED_OCCURRENCES, OVERFLOW_COUNT};
 use crate::intern::Token;
 
@@ -12,7 +13,8 @@ pub(super) fn find_lcs(
     after: &[Token],
     block: Option<Block<'_>>,
     histogram: &mut Histogram,
-) -> Option<Lcs> {
+    check: &mut Check<'_>,
+) -> Result<Option<Lcs>, Cancelled> {
     let mut search = LcsSearch {
         lcs: Lcs::default(),
         min_occurrences: MAX_SEED_OCCURRENCES,
@@ -26,23 +28,23 @@ pub(super) fn find_lcs(
             end: before.len() as u32 - block.index.before_end_distance,
         };
         let end = after_len - block.index.after_end_distance;
-        let mut pos = search.scan(before, after, &occurrences, 0, end - block.len);
+        let mut pos = search.scan(before, after, &occurrences, 0, end - block.len, check)?;
         let mut seeds = block.seeds(before.len() as u32);
         while let Some(seed) = seeds.next(end, pos, search.min_occurrences) {
-            let token = after[seed as usize];
-            let count = occurrences.count(token);
+            poll(check, Stage::Preprocess, seed as usize)?;
+            let count = occurrences.count(after[seed as usize]);
             pos = if search.can_seed(count) {
-                search.update_lcs(seed, token, count, &occurrences, before, after)
+                search.update_lcs(seed, count, &occurrences, before, after, check)?
             } else {
                 seed + 1
             };
         }
-        search.scan(before, after, &occurrences, pos.max(end), after_len);
+        search.scan(before, after, &occurrences, pos.max(end), after_len, check)?;
     } else {
-        search.scan(before, after, histogram, 0, after_len);
+        search.scan(before, after, histogram, 0, after_len, check)?;
     }
     histogram.clear();
-    if search.success() { Some(search.lcs) } else { None }
+    Ok(search.success().then_some(search.lcs))
 }
 
 trait Occurrences {
@@ -121,17 +123,19 @@ impl LcsSearch {
         occurrences: &impl Occurrences,
         mut pos: u32,
         seed_end: u32,
-    ) -> u32 {
+        check: &mut Check<'_>,
+    ) -> Result<u32, Cancelled> {
         let seeds = &after[..seed_end as usize];
         while let Some(&token) = seeds.get(pos as usize) {
+            poll(check, Stage::Preprocess, pos as usize)?;
             let count = occurrences.count(token);
             if self.can_seed(count) {
-                pos = self.update_lcs(pos, token, count, occurrences, before, after);
+                pos = self.update_lcs(pos, count, occurrences, before, after, check)?;
                 continue;
             }
             pos += 1;
         }
-        pos
+        Ok(pos)
     }
 
     fn can_seed(&mut self, occurrences: u32) -> bool {
@@ -139,7 +143,7 @@ impl LcsSearch {
         occurrences != 0 && occurrences <= self.min_occurrences
     }
 
-    fn success(&mut self) -> bool {
+    fn success(&self) -> bool {
         !self.found_cs || self.min_occurrences <= MAX_CHAIN_LEN
     }
 
@@ -147,14 +151,14 @@ impl LcsSearch {
     fn update_lcs(
         &mut self,
         after_pos: u32,
-        token: Token,
         count: u32,
         histogram: &impl Occurrences,
         before: &[Token],
         after: &[Token],
-    ) -> u32 {
+        check: &mut Check<'_>,
+    ) -> Result<u32, Cancelled> {
         let mut next_token_idx2 = after_pos + 1;
-        let mut occurrences_iter = histogram.positions(token, count);
+        let mut occurrences_iter = histogram.positions(after[after_pos as usize], count);
         let mut token_idx1 = occurrences_iter
             .next()
             .expect("an eligible seed occurs in the before range");
@@ -164,6 +168,7 @@ impl LcsSearch {
             let mut start1 = token_idx1;
             let mut start2 = after_pos;
             loop {
+                poll(check, Stage::Common, start1 as usize)?;
                 if start1 == 0 || start2 == 0 {
                     break;
                 }
@@ -187,6 +192,7 @@ impl LcsSearch {
             let mut end1 = token_idx1 + 1;
             let mut end2 = after_pos + 1;
             loop {
+                poll(check, Stage::Common, end1 as usize)?;
                 let token1 = before.get(end1 as usize);
                 let token2 = after.get(end2 as usize);
                 if matches!((token1, token2), (Some(token1), Some(token2)) if token1 == token2) {
@@ -229,6 +235,6 @@ impl LcsSearch {
             }
         }
 
-        next_token_idx2
+        Ok(next_token_idx2)
     }
 }

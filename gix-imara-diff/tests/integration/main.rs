@@ -13,6 +13,11 @@ use gix_imara_diff::{Algorithm, Diff, UnifiedDiffConfig};
 
 const ALL_ALGORITHMS: [Algorithm; 2] = [Algorithm::Histogram, Algorithm::Myers];
 
+mod controlled;
+mod interner;
+mod lazy_indent;
+mod prune_control;
+
 mod fuzzed {
     use std::{sync::mpsc, time::Duration};
 
@@ -774,6 +779,23 @@ fn an_expensive_minimal_split_keeps_searching_until_the_optimum_is_found() -> gi
     assert_myers_matches_git("expensive-minimal-split", Algorithm::MyersMinimal, (271, 271))
 }
 
+/// The large shared anchor keeps the search limit above 256, allowing the good-snake
+/// heuristic to run. Repeated blocks on either side expose incorrect diagonal scores
+/// and comparisons that align prefix starts instead of their candidate ends.
+#[test]
+fn good_snake_heuristics_match_gits_exact_edits_in_both_directions() -> gix_testtools::TestResult {
+    for (case, expected, reversed) in [
+        ("snake-7", (768, 1056), (1056, 768)),
+        ("snake-15", (576, 1536), (1568, 608)),
+        ("snake-18", (800, 800), (800, 800)),
+        ("snake-19", (672, 1152), (1152, 672)),
+    ] {
+        assert_myers_matches_git(case, Algorithm::Myers, expected)?;
+        assert_myers_matches_git(&format!("{case}-reversed"), Algorithm::Myers, reversed)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn trivial_myers_changes_match_git() -> gix_testtools::TestResult {
     for (case, additions) in [
@@ -952,6 +974,28 @@ fn assert_histogram_hunks_match_git(root: &Path, case: &str) -> gix_testtools::T
                 diff.hunks().collect::<Vec<_>>(),
                 git_hunks,
                 "{case}: histogram with {baseline} must match Git's exact hunk placement"
+            );
+            let controlled = Diff::try_compute_with(
+                Algorithm::Histogram,
+                &input.before,
+                &input.after,
+                input.interner.num_tokens(),
+                &mut |_| Ok(()),
+            )?;
+            let controlled = if indent_heuristic {
+                controlled.try_postprocess_lines(&input, &mut |_| Ok(()))?
+            } else {
+                controlled.try_postprocess_with(
+                    &input.before,
+                    &input.after,
+                    gix_imara_diff::NoSliderHeuristic,
+                    &mut |_| Ok(()),
+                )?
+            };
+            assert_eq!(
+                controlled.try_hunks(&mut |_| Ok(()))?,
+                git_hunks,
+                "{case}: controlled histogram with {baseline} must match Git's exact hunk placement"
             );
         }
     }

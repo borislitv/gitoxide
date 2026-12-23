@@ -154,6 +154,8 @@ pub use intern::{InternedInput, Interner, Token, TokenSource};
 #[cfg(feature = "unified_diff")]
 pub use unified_diff::{BasicLineDiffPrinter, EndsWithNewline, UnifiedDiff, UnifiedDiffConfig, UnifiedDiffPrinter};
 
+pub mod byte_input;
+pub mod control;
 mod histogram;
 mod intern;
 mod myers;
@@ -245,6 +247,124 @@ impl std::fmt::Debug for Diff {
 }
 
 impl Diff {
+    /// Collect all output hunks with checks in unchanged and changed runs. The
+    /// ordinary iterator cannot propagate errors, so this method returns only a
+    /// complete collection or cancellation, never a partially successful stream.
+    pub fn try_hunks(&self, check: &mut control::Check<'_>) -> Result<Vec<Hunk>, control::Cancelled> {
+        control::poll(check, control::Stage::Output, 0)?;
+        let (mut before, mut after) = (0, 0);
+        let mut result = Vec::new();
+        while before < self.removed.len() || after < self.added.len() {
+            // Skip aligned unchanged flags in bounded numeric chunks, rather
+            // than invoking two hunk-end scans and a check for every equal line.
+            for (left, right) in self.removed[before..]
+                .chunks(1024)
+                .zip(self.added[after..].chunks(1024))
+            {
+                let unchanged = left.iter().zip(right).take_while(|(a, b)| !**a && !**b).count();
+                before += unchanged;
+                after += unchanged;
+                control::poll(check, control::Stage::Output, before + after)?;
+                if unchanged < left.len().min(right.len()) {
+                    break;
+                }
+            }
+            if before == self.removed.len() && after == self.added.len() {
+                break;
+            }
+            let end_before = util::try_find_hunk_end(&self.removed, before as u32, check)? as usize;
+            let end_after = util::try_find_hunk_end(&self.added, after as u32, check)? as usize;
+            if end_before != before || end_after != after {
+                control::try_push(
+                    &mut result,
+                    Hunk {
+                        before: before as u32..end_before as u32,
+                        after: after as u32..end_after as u32,
+                    },
+                    check,
+                )?;
+            }
+            before = (end_before + 1).min(self.removed.len());
+            after = (end_after + 1).min(self.added.len());
+            control::poll(check, control::Stage::Output, before + after)?;
+        }
+        control::poll(check, control::Stage::Output, before + after)?;
+        Ok(result)
+    }
+
+    /// Controlled line postprocessing with byte-safe indentation scans and no
+    /// partial output on error. The ASCII slider's search is limited to 100
+    /// positions and 20 context lines on each side, as in the original algorithm.
+    pub fn try_postprocess_lines<T: AsRef<[u8]>>(
+        self,
+        input: &InternedInput<T>,
+        check: &mut control::Check<'_>,
+    ) -> Result<Self, control::Cancelled> {
+        self.try_postprocess_lines_with(&input.before, &input.after, &input.interner, check)
+    }
+
+    /// Controlled line sliders over explicit views (for example, a shared-tail
+    /// trimmed view), while retaining the complete immutable token dictionary.
+    /// Only lines actually scored by the slider are scanned for indentation.
+    pub fn try_postprocess_lines_with<T: AsRef<[u8]>>(
+        self,
+        before: &[Token],
+        after: &[Token],
+        interner: &Interner<T>,
+        check: &mut control::Check<'_>,
+    ) -> Result<Self, control::Cancelled> {
+        // A request-local, fixed-size memo: collisions only repeat a scan, and a
+        // hit always compares the full token from this immutable dictionary.
+        const SLOTS: usize = 256;
+        let mut indents = [None; SLOTS];
+        self.try_postprocess_with_fallible_heuristic(
+            before,
+            after,
+            |tokens, hunk, earliest, check| {
+                control::poll(check, control::Stage::Postprocess, hunk.start as usize)?;
+                slider_heuristic::try_best_slider_end(tokens, hunk, earliest, |token| {
+                    let slot = &mut indents[token.0 as usize % SLOTS];
+                    if let Some((id, level)) = *slot
+                        && id == token
+                    {
+                        return Ok(level);
+                    }
+                    control::poll(check, control::Stage::Postprocess, token.0 as usize)?;
+                    let level = IndentLevel::try_for_ascii_line(interner[token].as_ref(), 8, check)?;
+                    *slot = Some((token, level));
+                    Ok(level)
+                })
+            },
+            check,
+        )
+    }
+
+    /// Compute a complete diff with request-local fallible checks inside all
+    /// algorithms. The input must already contain numeric tokens; arbitrary
+    /// generic `Hash`/`Eq` callbacks are not made cancellable by this method.
+    /// Use [`byte_input::ByteInput`] for controlled byte-line preparation.
+    /// No partially computed `Diff` is returned on cancellation.
+    pub fn try_compute_with(
+        algorithm: Algorithm,
+        before: &[Token],
+        after: &[Token],
+        num_tokens: u32,
+        check: &mut control::Check<'_>,
+    ) -> Result<Self, control::Cancelled> {
+        assert!(before.len() < i32::MAX as usize && after.len() < i32::MAX as usize);
+        let mut diff = Self::default();
+        for (out, len) in [(&mut diff.removed, before.len()), (&mut diff.added, after.len())] {
+            control::try_reserve(out, len, check)?;
+            while out.len() < len {
+                out.resize((out.len() + 1024).min(len), false);
+                control::poll(check, control::Stage::Preprocess, out.len())?;
+            }
+        }
+        diff.try_diff(algorithm, before, after, num_tokens, check)?;
+        control::poll(check, control::Stage::Output, diff.removed.len() + diff.added.len())?;
+        Ok(diff)
+    }
+
     /// Computes an edit-script that transforms `input.before` into `input.after` using
     /// the specified `algorithm`
     pub fn compute<T>(algorithm: Algorithm, input: &InternedInput<T>) -> Diff {
@@ -270,13 +390,33 @@ impl Diff {
         self.added.clear();
         self.removed.resize(before.len(), false);
         self.added.resize(after.len(), false);
+        self.try_diff(algorithm, before, after, num_tokens, &mut |_| Ok(()))
+            .expect("diff exceeds search or allocation limits");
+    }
+
+    fn try_diff(
+        &mut self,
+        algorithm: Algorithm,
+        before: &[Token],
+        after: &[Token],
+        num_tokens: u32,
+        check: &mut control::Check<'_>,
+    ) -> Result<(), control::Cancelled> {
         self.rediff_after_slide = algorithm == Algorithm::Histogram;
         match algorithm {
             // Like Git, don't strip the common prefix and suffix, as it changes which lines histogram anchors.
-            Algorithm::Histogram => histogram::diff(before, after, &mut self.removed, &mut self.added, num_tokens),
+            Algorithm::Histogram => {
+                histogram::try_diff(before, after, &mut self.removed, &mut self.added, num_tokens, check)
+            }
             // Myers trims the common ends itself, as it needs to count the tokens of the whole input first.
-            Algorithm::Myers => myers::diff(before, after, &mut self.removed, &mut self.added, false),
-            Algorithm::MyersMinimal => myers::diff(before, after, &mut self.removed, &mut self.added, true),
+            Algorithm::Myers | Algorithm::MyersMinimal => myers::try_diff(
+                before,
+                after,
+                &mut self.removed,
+                &mut self.added,
+                algorithm == Algorithm::MyersMinimal,
+                check,
+            ),
         }
     }
 

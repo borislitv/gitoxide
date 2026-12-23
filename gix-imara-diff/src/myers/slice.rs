@@ -4,9 +4,9 @@
 use std::mem::take;
 use std::ops::RangeBounds;
 
+use crate::control::{Cancelled, Check, Stage, poll};
 use crate::intern::Token;
 use crate::myers::preprocess::PreprocessedFile;
-use crate::util::common_edges;
 
 /// A slice of a preprocessed file used during the Myers algorithm's divide-and-conquer.
 ///
@@ -31,10 +31,14 @@ impl<'a> FileSlice<'a> {
         }
     }
 
-    pub fn mark_changed(&mut self) {
-        for &i in self.indices {
-            self.changed[i as usize] = true;
+    pub fn try_mark_changed(&mut self, check: &mut Check<'_>) -> Result<(), Cancelled> {
+        for (n, indices) in self.indices.chunks(1024).enumerate() {
+            for &i in indices {
+                self.changed[i as usize] = true;
+            }
+            poll(check, Stage::Myers, n * 1024 + indices.len())?;
         }
+        Ok(())
     }
 
     pub fn borrow(&mut self) -> FileSlice<'_> {
@@ -65,12 +69,15 @@ impl<'a> FileSlice<'a> {
         }
     }
 
-    pub fn strip_common(&mut self, other: &mut Self) {
-        let (start, common_postfix) = common_edges(self.tokens, other.tokens);
-        let end = self.len() - common_postfix;
+    pub fn try_strip_common(&mut self, other: &mut Self, check: &mut Check<'_>) -> Result<(), Cancelled> {
+        let start = crate::util::try_common_prefix(self.tokens, other.tokens, check)?;
+        let suffix =
+            crate::util::try_common_postfix(&self.tokens[start as usize..], &other.tokens[start as usize..], check)?;
+        let end = self.len() - suffix;
         *self = take(self).slice(start..end);
-        let end = other.len() - common_postfix;
+        let end = other.len() - suffix;
         *other = take(other).slice(start..end);
+        Ok(())
     }
 
     pub fn len(&self) -> u32 {

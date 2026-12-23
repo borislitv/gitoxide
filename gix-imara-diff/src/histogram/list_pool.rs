@@ -1,6 +1,7 @@
 // Modified for gitoxide from the upstream imara-diff crate.
 // Upstream source: git cat-file -p 32d1e45d3df061e6ccba6db7fdce92db29e345d8:src/histogram/list_pool.rs
 
+use crate::control::{Cancelled, Check, try_reserve};
 use crate::histogram::{MAX_SEED_OCCURRENCES, OVERFLOW_COUNT};
 
 /// A small list of entity references allocated from a pool.
@@ -116,9 +117,9 @@ fn is_sclass_max_length(len: u32) -> bool {
 
 impl ListPool {
     /// Create a new list pool.
-    pub fn new(capacity: u32) -> Self {
+    pub fn new() -> Self {
         Self {
-            data: Vec::with_capacity(capacity as usize),
+            data: Vec::new(),
             free: [u32::MAX; NUM_SIZE_CLASS],
             generation: 1,
         }
@@ -141,18 +142,19 @@ impl ListPool {
     /// Returns the first index of an available segment of `self.data` containing
     /// `sclass_size(sclass)` elements. The allocated memory is filled with reserved
     /// values.
-    fn alloc(&mut self, sclass: SizeClass) -> usize {
+    fn alloc(&mut self, sclass: SizeClass, check: &mut Check<'_>) -> Result<usize, Cancelled> {
         let freelist_head = self.free[sclass as usize];
         // First try the free list for this size class.
         if freelist_head == u32::MAX {
             // Nothing on the free list. Allocate more memory.
             let offset = self.data.len();
+            try_reserve(&mut self.data, sclass_size(sclass), check)?;
             self.data.resize(offset + sclass_size(sclass), u32::MAX);
-            offset
+            Ok(offset)
         } else {
             // take allocation of the free list (linked list)
             self.free[sclass as usize] = self.data[freelist_head as usize];
-            freelist_head as usize
+            Ok(freelist_head as usize)
         }
     }
 
@@ -183,16 +185,23 @@ impl ListPool {
     /// Reallocate a block to a different size class.
     ///
     /// Copy `elems_to_copy` elements from the old to the new block.
-    fn realloc(&mut self, block: usize, from_sclass: SizeClass, to_sclass: SizeClass, elems_to_copy: usize) -> usize {
+    fn realloc(
+        &mut self,
+        block: usize,
+        from_sclass: SizeClass,
+        to_sclass: SizeClass,
+        elems_to_copy: usize,
+        check: &mut Check<'_>,
+    ) -> Result<usize, Cancelled> {
         debug_assert!(elems_to_copy <= sclass_size(from_sclass));
         debug_assert!(elems_to_copy <= sclass_size(to_sclass));
-        let new_block = self.alloc(to_sclass);
+        let new_block = self.alloc(to_sclass, check)?;
 
         let (old, new) = self.mut_slices(block, new_block);
         new[0..elems_to_copy].copy_from_slice(&old[0..elems_to_copy]);
 
         self.free(block, from_sclass);
-        new_block
+        Ok(new_block)
     }
 }
 
@@ -219,7 +228,7 @@ impl ListHandle {
 
     /// Records an occurrence and stores its position if the list has room.
     #[inline]
-    pub fn push(&mut self, element: u32, pool: &mut ListPool) {
+    pub fn push(&mut self, element: u32, pool: &mut ListPool, check: &mut Check<'_>) -> Result<(), Cancelled> {
         match self.count(pool) {
             0 => {
                 self.generation = pool.generation;
@@ -227,8 +236,8 @@ impl ListHandle {
                 self.count = 1;
             }
             1 => {
-                // This is an empty list. Allocate a block and set length=1.
-                let block = pool.alloc(0);
+                // The first position was stored inline.
+                let block = pool.alloc(0, check)?;
                 pool.data[block] = self.index;
                 pool.data[block + 1] = element;
                 self.index = block as u32;
@@ -241,7 +250,7 @@ impl ListHandle {
                 if is_sclass_max_length(len) {
                     // Reallocate, preserving length + all old elements.
                     let sclass = sclass_for_length(len);
-                    block = pool.realloc(idx, sclass - 1, sclass, len as usize);
+                    block = pool.realloc(idx, sclass - 1, sclass, len as usize, check)?;
                     self.index = block as u32;
                 } else {
                     block = idx;
@@ -253,5 +262,6 @@ impl ListHandle {
             MAX_SEED_OCCURRENCES => self.count += 1,
             _ => (),
         }
+        Ok(())
     }
 }

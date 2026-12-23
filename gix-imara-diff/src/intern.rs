@@ -1,11 +1,14 @@
 // Modified for gitoxide from the upstream imara-diff crate.
 // Upstream source: git cat-file -p 32d1e45d3df061e6ccba6db7fdce92db29e345d8:src/intern.rs
 
+use std::borrow::Borrow;
 use std::hash::{BuildHasher as _, Hash};
 use std::ops::Index;
 
 use hashbrown::DefaultHashBuilder as RandomState;
 use hashbrown::hash_table::{Entry, HashTable};
+
+use crate::control::{Cancelled, Check, Stage, poll};
 
 /// A token represented as an interned integer.
 ///
@@ -158,9 +161,26 @@ pub struct Interner<T> {
     tokens: Vec<T>,
     table: HashTable<Token>,
     hasher: RandomState,
+    // Separate byte-only index: cached hashes avoid calling generic Hash/Eq in
+    // checked numeric rehashes. Generic operations use their own legacy table.
+    byte_index: crate::byte_input::TokenIndex,
+    byte_indexed: usize,
 }
 
 impl<T> Interner<T> {
+    /// Clear owned token allocations in bounded batches. Controlled byte
+    /// insertion never populates the legacy generic hash table; callers mixing
+    /// generic insertion must not claim that table's cleanup is controlled.
+    pub fn clear_with_control(&mut self, check: &mut crate::control::Check<'_>) {
+        crate::control::clear_with(&mut self.tokens, check);
+        self.byte_index.clear();
+        let _ = check(crate::control::Checkpoint {
+            stage: crate::control::Stage::Cleanup,
+            processed: 0,
+        });
+        self.byte_indexed = 0;
+        self.table.clear();
+    }
     /// Create an Interner with an initial capacity calculated by summing the results of calling
     /// [`estimate_tokens`](TokenSource::estimate_tokens) methods of `before` and `after`.
     pub fn new_for_token_source<S: TokenSource<Token = T>>(before: &S, after: &S) -> Self {
@@ -173,11 +193,15 @@ impl<T> Interner<T> {
             tokens: Vec::with_capacity(capacity),
             table: HashTable::with_capacity(capacity),
             hasher: RandomState::default(),
+            byte_index: Default::default(),
+            byte_indexed: 0,
         }
     }
 
     /// Remove all interned tokens.
     pub fn clear(&mut self) {
+        self.byte_index.clear();
+        self.byte_indexed = 0;
         self.table.clear();
         self.tokens.clear();
     }
@@ -189,6 +213,45 @@ impl<T> Interner<T> {
 }
 
 impl<T: Hash + Eq> Interner<T> {
+    // Generic operations are intentionally uncontrolled. If byte insertion was
+    // used, materialize their ordinary hash table only on this explicit path.
+    fn sync_generic_table(&mut self) {
+        if self.table.len() != self.tokens.len() {
+            self.table.clear();
+            for (i, token) in self.tokens.iter().enumerate() {
+                self.table
+                    .insert_unique(self.hasher.hash_one(token), Token(i as u32), |&t| {
+                        self.hasher.hash_one(&self.tokens[t.0 as usize])
+                    });
+            }
+        }
+    }
+    /// Intern a borrowed token, acquiring ownership only when it is new.
+    ///
+    /// The borrowed and owned forms must have matching hash and equality
+    /// implementations, as required by [`Borrow`].
+    pub fn intern_ref<Q>(&mut self, token: &Q) -> Token
+    where
+        T: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = T> + ?Sized,
+    {
+        self.sync_generic_table();
+        let hash = self.hasher.hash_one(token);
+        match self.table.entry(
+            hash,
+            |&it| self.tokens[it.0 as usize].borrow() == token,
+            |&it| self.hasher.hash_one(&self.tokens[it.0 as usize]),
+        ) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let interned = Token(self.tokens.len() as u32);
+                entry.insert(interned);
+                self.tokens.push(token.to_owned());
+                interned
+            }
+        }
+    }
+
     /// Create an Interner with an initial capacity calculated by calling
     /// [`estimate_tokens`](TokenSource::estimate_tokens) methods of `before` and `after`
     pub fn reserve_for_token_source<S: TokenSource<Token = T>>(&mut self, before: &S, after: &S) {
@@ -201,6 +264,7 @@ impl<T: Hash + Eq> Interner<T> {
     ///
     /// * `capacity` - The number of additional tokens to reserve space for
     pub fn reserve(&mut self, capacity: usize) {
+        self.sync_generic_table();
         self.table
             .reserve(capacity, |&token| self.hasher.hash_one(&self.tokens[token.0 as usize]));
         self.tokens.reserve(capacity);
@@ -208,6 +272,7 @@ impl<T: Hash + Eq> Interner<T> {
 
     /// Intern `token` and return the interned integer.
     pub fn intern(&mut self, token: T) -> Token {
+        self.sync_generic_table();
         let hash = self.hasher.hash_one(&token);
         match self.table.entry(
             hash,
@@ -226,6 +291,9 @@ impl<T: Hash + Eq> Interner<T> {
 
     /// Erases `first_erased_token` and any tokens interned afterward from the interner.
     pub fn erase_tokens_after(&mut self, first_erased_token: Token) {
+        self.sync_generic_table();
+        self.byte_index.clear();
+        self.byte_indexed = 0;
         assert!(first_erased_token.0 <= self.tokens.len() as u32);
         let retained = first_erased_token.0 as usize;
         let erased = self.tokens.len() - retained;
@@ -254,5 +322,144 @@ impl<T> Index<Token> for Interner<T> {
     type Output = T;
     fn index(&self, index: Token) -> &Self::Output {
         &self.tokens[index.0 as usize]
+    }
+}
+
+impl Interner<Vec<u8>> {
+    /// Enumerate all controlled byte backing owners at a quiescent boundary.
+    /// Mixing in the generic hash table is not a controlled ownership contract.
+    pub fn retain_byte_backings(&self, check: &mut crate::control::Check<'_>) -> Result<(), crate::control::Cancelled> {
+        if !self.table.is_empty() {
+            return Err(crate::control::Cancelled);
+        }
+        crate::control::retain_vec(&self.tokens, check)?;
+        self.byte_index.retain_backings(check)?;
+        for chunk in self.tokens.chunks(32) {
+            for token in chunk {
+                crate::control::retain_vec(token, check)?;
+            }
+            crate::control::poll(check, crate::control::Stage::Index, chunk.len())?;
+        }
+        Ok(())
+    }
+    /// Intern bytes with checks inside hashing, collision equality and ownership
+    /// copies. Unlike `intern_ref`, no generic Hash/Eq/ToOwned callback is used.
+    /// A cancelled insertion does not publish a new token. Existing generic
+    /// tokens are indexed incrementally, also using controlled byte hashes.
+    pub fn try_intern_bytes(
+        &mut self,
+        bytes: &[u8],
+        check: &mut crate::control::Check<'_>,
+    ) -> Result<Token, crate::control::Cancelled> {
+        while self.byte_indexed < self.tokens.len() {
+            let id = self.byte_indexed;
+            let hash = crate::byte_input::hash_bytes(&self.tokens[id], check)?;
+            self.byte_index.prepare(check)?;
+            self.byte_index.insert_prepared(hash, id as u32);
+            self.byte_indexed += 1;
+            crate::control::poll(check, crate::control::Stage::Hash, 0)?;
+        }
+        let token = crate::byte_input::intern(bytes, &mut self.tokens, &mut self.byte_index, check)?;
+        self.byte_indexed = self.tokens.len();
+        Ok(token)
+    }
+}
+
+/// Exclusive controlled token storage for repeated prepared-input censuses.
+///
+/// The interner is exposed read-only: no generic insertion, erase, clear or
+/// mutable token access can bypass the owned-backing protocol. Numeric input
+/// sequences remain mutable and must still be censused. Every fresh nonempty
+/// token transfers its actual admitted capacity with `BackingOwned`; clearing
+/// frees each Vec before `BackingFreed`, including after a persistent stop.
+/// Adapters must route these events to the same job's `Allocations`. Call
+/// `clear_with_control` before dropping this owner or starting trace pinning.
+/// During panic unwind the enclosing job must destroy this owner before its
+/// registry; conservative leases may then be released by registry destruction.
+/// There is intentionally no mutable generic-interner escape hatch:
+///
+/// ```compile_fail
+/// use gix_imara_diff::byte_input::OwnedByteInput;
+/// let mut input = OwnedByteInput::default();
+/// input.interner.intern(vec![b'x']);
+/// ```
+#[derive(Default)]
+pub struct OwnedByteInput {
+    input: InternedInput<Vec<u8>>,
+}
+
+impl std::ops::Deref for OwnedByteInput {
+    type Target = InternedInput<Vec<u8>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.input
+    }
+}
+
+impl OwnedByteInput {
+    /// Mutable numeric sequences, never mutable token storage.
+    pub fn sequences_mut(&mut self) -> (&mut Vec<Token>, &mut Vec<Token>) {
+        (&mut self.input.before, &mut self.input.after)
+    }
+
+    /// Intern a line, registering only newly owned nonempty backing. A failed
+    /// insertion or ownership transfer clears the private input before return.
+    pub fn try_intern(&mut self, bytes: &[u8], check: &mut Check<'_>) -> Result<Token, Cancelled> {
+        let previous = self.input.interner.num_tokens();
+        let result = self.input.interner.try_intern_bytes(bytes, check).and_then(|token| {
+            if token.0 == previous {
+                let data = &self.input.interner[token];
+                if data.capacity() != 0 {
+                    poll(
+                        check,
+                        Stage::BackingOwned {
+                            address: data.as_ptr() as usize,
+                        },
+                        data.capacity(),
+                    )?;
+                }
+            }
+            Ok(token)
+        });
+        if result.is_err() {
+            self.clear_with_control(check);
+        }
+        result
+    }
+
+    /// Enumerate mutable outer storage and index arrays, not immutable tokens.
+    /// The private byte-only insertion path is the ownership proof, not an
+    /// arbitrary boolean saying a generic interner is controlled.
+    pub fn retain_backings(&self, check: &mut Check<'_>) -> Result<(), Cancelled> {
+        crate::control::retain_vec(&self.input.before, check)?;
+        crate::control::retain_vec(&self.input.after, check)?;
+        crate::control::retain_vec(&self.input.interner.tokens, check)?;
+        self.input.interner.byte_index.retain_backings(check)
+    }
+
+    /// Free nested storage before returning its charge. Checks after at most
+    /// 32 token destructions continue after stop; live tokens remain charged.
+    pub fn clear_with_control(&mut self, check: &mut Check<'_>) {
+        self.input.before.clear();
+        self.input.after.clear();
+        let mut cleared = 0;
+        while let Some(token) = self.input.interner.tokens.pop() {
+            let address = if token.capacity() == 0 {
+                0
+            } else {
+                token.as_ptr() as usize
+            };
+            drop(token);
+            if address != 0 {
+                let _ = poll(check, Stage::BackingFreed { address }, 0);
+            }
+            cleared += 1;
+            if cleared % 32 == 0 {
+                let _ = poll(check, Stage::Cleanup, cleared);
+            }
+        }
+        self.input.interner.byte_index.clear();
+        self.input.interner.byte_indexed = 0;
+        let _ = poll(check, Stage::Cleanup, cleared);
     }
 }
