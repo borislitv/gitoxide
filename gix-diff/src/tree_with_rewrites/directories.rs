@@ -1,10 +1,14 @@
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
-use bstr::{BStr, BString, ByteSlice};
+use bstr::{BStr, ByteSlice};
+use gix_error::{ErrorExt, Result};
 
 use super::{Action, ChangeRef};
-use crate::tree::visit::Change;
+use crate::{
+    blob::control::{self, BYTE_CHUNK},
+    rewrites::{tracker::visit, work::Work},
+    tree::visit::Change,
+};
 
 /// Buffers directory changes to infer directory renames from finalized file renames.
 ///
@@ -44,22 +48,33 @@ pub(super) struct Directories {
     path_backing: Vec<u8>,
     /// Indices into `changes`, sorted by path for binary search without reordering emission.
     paths: Vec<usize>,
-    /// Source index to destination path to supporting file-rename count, including unrepresented destinations.
-    renames: BTreeMap<usize, BTreeMap<BString, usize>>,
+    /// One vote per supporting rename. Every changed parent except the repository
+    /// root has a directory index. Keep votes flat so allocations are admissible.
+    votes: Vec<(usize, Option<usize>)>,
 }
 
 impl Directories {
-    pub fn push(&mut self, change: Change, location: &BStr) {
+    pub fn push(&mut self, change: Change, location: &BStr, work: &mut Work<'_, '_>) -> Result {
         let start = self.path_backing.len();
-        self.path_backing.extend_from_slice(location);
-        self.changes.push((change, start..self.path_backing.len()));
+        work.reserve(&mut self.path_backing, location.len())?;
+        if let Some(check) = work.0.as_deref_mut() {
+            for chunk in location.chunks(BYTE_CHUNK) {
+                self.path_backing.extend_from_slice(chunk);
+                check(control::Checkpoint {
+                    stage: control::Stage::Copy,
+                    processed: self.path_backing.len(),
+                })
+                .map_err(|e| e.raise())?;
+            }
+        } else {
+            self.path_backing.extend_from_slice(location);
+        }
+        work.push(&mut self.changes, (change, start..self.path_backing.len()))
     }
 
-    pub fn index_paths(&mut self) {
-        self.paths = (0..self.changes.len()).collect();
-        self.paths.sort_by(|&a, &b| {
-            self.path_backing[self.changes[a].1.clone()].cmp(&self.path_backing[self.changes[b].1.clone()])
-        });
+    pub fn index_paths(&mut self, work: &mut Work<'_, '_>) -> Result {
+        self.paths = work.collect(0..self.changes.len())?;
+        work.sort_paths(&mut self.paths, |&idx| &self.path_backing[self.changes[idx].1.clone()])
     }
 
     fn find(&self, path: &BStr, deletion: bool) -> Option<usize> {
@@ -71,17 +86,44 @@ impl Directories {
         (matches!(self.changes[index].0, Change::Deletion { .. }) == deletion).then_some(index)
     }
 
-    pub fn record_rename(&mut self, source_path: &BStr, dest_path: &BStr) {
+    pub fn change<'a>(
+        &mut self,
+        dest: visit::Destination<'a, Change>,
+        source: Option<visit::Source<'a, Change>>,
+        work: &mut Work<'_, '_>,
+    ) -> Result<ChangeRef<'a>> {
+        let Some(source) = source else {
+            return Ok(ChangeRef::from_tree_change(&dest.change, dest.location));
+        };
+        let copy = source.kind == visit::SourceKind::Copy;
+        if !copy {
+            self.record_rename(source.location, dest.location, work)?;
+        }
+        Ok(ChangeRef::Rewrite {
+            source_location: source.location,
+            source_entry_mode: source.entry_mode,
+            source_id: match source.change {
+                Change::Modification { previous_oid, .. } => *previous_oid,
+                change => change.oid().to_owned(),
+            },
+            source_relation: source.change.relation(),
+            entry_mode: dest.change.entry_mode(),
+            id: dest.change.oid().to_owned(),
+            relation: dest.change.relation(),
+            similarity: source.similarity,
+            location: dest.location,
+            copy,
+        })
+    }
+
+    fn record_rename(&mut self, source_path: &BStr, dest_path: &BStr, work: &mut Work<'_, '_>) -> Result {
         let (Some((mut source, _)), Some((mut dest, _))) = (split_parent(source_path), split_parent(dest_path)) else {
-            return;
+            return Ok(());
         };
         while let Some(source_index) = self.find(source, true) {
-            let candidates = self.renames.entry(source_index).or_default();
-            if let Some(count) = candidates.get_mut(dest) {
-                *count += 1;
-            } else {
-                candidates.insert(dest.to_owned(), 1);
-            }
+            let dest_index = self.find(dest, false);
+            work.push(&mut self.votes, (source_index, dest_index))?;
+            work.tick(self.votes.len())?;
 
             // Like Git, infer ancestors only while their relative directory suffixes agree.
             let (Some((source_parent, source_name)), Some((dest_parent, dest_name))) =
@@ -94,34 +136,44 @@ impl Directories {
             }
             (source, dest) = (source_parent, dest_parent);
         }
+        Ok(())
     }
 
-    pub fn emit(&self, mut visit: impl FnMut(ChangeRef<'_>) -> Action) -> Action {
-        let mut renames = BTreeMap::new();
-        let mut destinations = BTreeSet::new();
-        for (&source, candidates) in &self.renames {
-            let max_count = candidates.values().copied().max().unwrap_or(0);
-            let mut winners = candidates.iter().filter(|(_, count)| **count == max_count);
-            let Some((dest, _)) = winners.next() else {
-                continue;
-            };
-            if winners.next().is_some() {
-                continue;
+    pub fn emit(&mut self, mut visit: impl FnMut(ChangeRef<'_>) -> Action, work: &mut Work<'_, '_>) -> Result {
+        work.sort_by(&mut self.votes, Ord::cmp)?;
+        let slots = if self.votes.is_empty() { 0 } else { self.changes.len() };
+        let mut renames = work.collect(std::iter::repeat_n(None, slots))?;
+        let mut destinations = work.collect(std::iter::repeat_n(false, slots))?;
+        let mut pos = 0;
+        while let Some(&(source, _)) = self.votes.get(pos) {
+            let (mut max, mut winner) = (0, None);
+            while let Some(&(src, dest)) = self.votes.get(pos)
+                && src == source
+            {
+                let start = pos;
+                while self.votes.get(pos) == Some(&(source, dest)) {
+                    pos += 1;
+                    work.tick(pos)?;
+                }
+                let count = pos - start;
+                if count >= max {
+                    winner = if count == max { None } else { dest };
+                    max = count;
+                }
             }
-            let Some(dest) = self.find(dest.as_bstr(), false) else {
-                // A tree change cannot represent the repository root.
-                continue;
-            };
-            renames.insert(source, dest);
-            destinations.insert(dest);
+            if let Some(dest) = winner {
+                renames[source] = Some(dest);
+                destinations[dest] = true;
+            }
         }
 
         for (index, (change, location)) in self.changes.iter().enumerate() {
-            if destinations.contains(&index) || matches!(change, Change::Modification { .. }) {
+            work.tick(index + 1)?;
+            if destinations.get(index) == Some(&true) || matches!(change, Change::Modification { .. }) {
                 continue;
             }
-            let change = match renames.get(&index) {
-                Some(&dest) => {
+            let change = match renames.get(index).copied().flatten() {
+                Some(dest) => {
                     let (dest, dest_location) = &self.changes[dest];
                     ChangeRef::Rewrite {
                         source_location: self.path_backing[location.clone()].as_bstr(),
@@ -138,9 +190,11 @@ impl Directories {
                 }
                 None => ChangeRef::from_tree_change(change, self.path_backing[location.clone()].as_bstr()),
             };
-            visit(change)?;
+            if visit(change).is_break() {
+                break;
+            }
         }
-        std::ops::ControlFlow::Continue(())
+        Ok(())
     }
 }
 

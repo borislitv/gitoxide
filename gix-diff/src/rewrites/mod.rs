@@ -4,6 +4,7 @@ use crate::Rewrites;
 pub mod tracker;
 
 pub(crate) mod similarity;
+pub(crate) mod work;
 
 /// Git's byte-span similarity score, independent of line ordering and line-diff algorithms.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

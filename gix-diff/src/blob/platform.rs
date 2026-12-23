@@ -1,4 +1,4 @@
-use gix_error::Result;
+use gix_error::{ErrorExt, Result};
 use std::{cmp::Ordering, io::Write, process::Stdio};
 
 use bstr::{BStr, BString, ByteSlice};
@@ -28,12 +28,35 @@ enum CacheKeyKind {
 }
 
 /// A stored value representing a diffable resource.
-#[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Debug)]
+#[derive(Clone)]
 pub(crate) struct CacheValue {
     /// The outcome of converting a resource into a diffable format using [Pipeline::convert_to_diffable()].
     conversion: pipeline::Outcome,
     /// A possibly empty buffer, depending on `conversion.data` which may indicate the data is considered binary.
-    buffer: Vec<u8>,
+    buffer: ResourceBacking,
+}
+
+#[derive(Clone)]
+enum ResourceBacking {
+    Buffer(Vec<u8>),
+    Raw(crate::blob::raw::RawBlob),
+}
+
+impl ResourceBacking {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Buffer(buffer) => buffer,
+            Self::Raw(owner) => owner.as_slice(),
+        }
+    }
+
+    /// Only arena-admitted mutable buffers participate in buffer recycling.
+    fn into_buffer(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Buffer(buffer) => Some(buffer),
+            Self::Raw(_) => None,
+        }
+    }
 }
 
 impl std::hash::Hash for CacheKey {
@@ -75,6 +98,15 @@ impl Default for CacheKey {
 }
 
 impl CacheKey {
+    fn try_clone_controlled(&self, check: &mut crate::blob::control::Check<'_>) -> Result<Self> {
+        let location = crate::blob::control::try_copy_bytes(&self.location, check).map_err(|e| e.raise())?;
+        Ok(Self {
+            id: self.id,
+            location: location.into(),
+            kind: self.kind,
+            mode: self.mode,
+        })
+    }
     fn set_location(&mut self, rela_path: &BStr) {
         self.location.clear();
         self.location.extend_from_slice(rela_path);
@@ -172,7 +204,7 @@ pub mod resource {
                 driver_index: value.conversion.driver_index,
                 data: value.conversion.data.map_or(Data::Missing, |data| match data {
                     pipeline::Data::Buffer { is_derived } => Data::Buffer {
-                        buf: &value.buffer,
+                        buf: value.buffer.as_slice(),
                         is_derived,
                     },
                     pipeline::Data::Binary { size } => Data::Binary { size },
@@ -266,7 +298,9 @@ pub mod set_resource {
     impl std::fmt::Display for Error {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             match self {
-                Self::InvalidMode { mode } => write!(f, "Can only diff blobs and links, not {mode:?}"),
+                Self::InvalidMode { mode } => {
+                    write!(f, "Can only diff blobs and links, not {mode:?}")
+                }
                 Self::Attributes { kind, rela_path } => {
                     write!(f, "Failed to obtain attributes for {kind} resource at \"{rela_path}\"")
                 }
@@ -520,6 +554,370 @@ pub struct Options {
 
 /// Lifecycle
 impl Platform {
+    /// Validate the service-only raw object path before reading any attributes,
+    /// filesystem data, filters or external drivers. Existing oversized legacy
+    /// caches are rejected, not traversed on a controlled request's behalf.
+    pub fn validate_controlled_raw(&self) -> Result {
+        if self.filter_mode != pipeline::Mode::ToGit
+            || self.filter.roots.old_root.is_some()
+            || self.filter.roots.new_root.is_some()
+            || !self.filter.drivers.is_empty()
+            || self.diff_cache.capacity() > 16
+            || (!self.diff_cache.is_empty() && !self.controlled_raw)
+            || self.free_list.len() > 2
+        {
+            return Err(message(
+                "controlled diff requires raw ToGit objects, no roots/drivers and a fresh bounded cache",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Load a raw immutable object without consulting attribute or conversion
+    /// pipelines. The provider must itself honour request control while filling
+    /// the buffer. Only two current resources and two spare buffers are retained.
+    /// No external command or worktree/filter code is reachable from this method.
+    pub fn set_resource_controlled_raw(
+        &mut self,
+        id: gix_hash::ObjectId,
+        mode: gix_object::tree::EntryKind,
+        path: &BStr,
+        kind: ResourceKind,
+        objects: &impl gix_object::FindObjectOrHeader,
+        check: &mut crate::blob::control::Check<'_>,
+    ) -> Result {
+        self.set_resource_controlled_raw_inner(id, mode, path, kind, objects, None, check)
+    }
+
+    /// Like [`Self::set_resource_controlled_raw`], but retain a caller-verified,
+    /// self-admitted immutable owner instead of filling a scratch `Vec`.
+    ///
+    /// The header is obtained independently from `objects`. The owner must match
+    /// the requested OID, blob kind and exact header length. Missing/error results
+    /// are terminal: this method never falls back to `Find`. Existing raw cache
+    /// hits retain their owner without reacquiring it. Clear the cache between
+    /// source/job scopes; OID-only cache keys do not authorize source access.
+    /// A non-null hit backed by a legacy `Vec` is rejected, without replacing
+    /// it: call [`Self::clear_controlled_raw`] before switching acquisition modes.
+    /// See [`crate::blob::raw::RawBlob`] for backing and metadata admission duties.
+    #[expect(clippy::too_many_arguments)]
+    pub fn set_resource_controlled_raw_with_owner(
+        &mut self,
+        id: gix_hash::ObjectId,
+        mode: gix_object::tree::EntryKind,
+        path: &BStr,
+        kind: ResourceKind,
+        objects: &impl gix_object::FindObjectOrHeader,
+        lookup: &mut crate::blob::raw::Lookup<'_>,
+        check: &mut crate::blob::control::Check<'_>,
+    ) -> Result {
+        self.set_resource_controlled_raw_inner(id, mode, path, kind, objects, Some(lookup), check)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn set_resource_controlled_raw_inner(
+        &mut self,
+        id: gix_hash::ObjectId,
+        mode: gix_object::tree::EntryKind,
+        path: &BStr,
+        kind: ResourceKind,
+        objects: &impl gix_object::FindObjectOrHeader,
+        lookup: Option<&mut crate::blob::raw::Lookup<'_>>,
+        check: &mut crate::blob::control::Check<'_>,
+    ) -> Result {
+        use crate::blob::control::{BYTE_CHUNK, Checkpoint, Stage, try_reserve};
+        self.validate_controlled_raw()?;
+        if !matches!(
+            mode,
+            gix_object::tree::EntryKind::Blob
+                | gix_object::tree::EntryKind::BlobExecutable
+                | gix_object::tree::EntryKind::Link
+        ) {
+            return Err(message("controlled diff resource is not a blob or symlink").into());
+        }
+        if path.len() > 65536 {
+            return Err(message("controlled diff path exceeds 64 KiB metadata limit").into());
+        }
+        *match kind {
+            ResourceKind::OldOrSource => &mut self.old,
+            ResourceKind::NewOrDestination => &mut self.new,
+        } = None;
+        let mut location = Vec::new();
+        try_reserve(&mut location, path.len(), check).map_err(|e| e.raise())?;
+        for chunk in path.chunks(BYTE_CHUNK) {
+            location.extend_from_slice(chunk);
+            check(Checkpoint {
+                stage: Stage::Copy,
+                processed: location.len(),
+            })
+            .map_err(|e| e.raise())?;
+        }
+        let key = CacheKey {
+            id: (!id.is_null()).then_some(id),
+            location: location.into(),
+            kind: CacheKeyKind::Object,
+            mode,
+        };
+        check(Checkpoint {
+            stage: Stage::Graph,
+            processed: 0,
+        })
+        .map_err(|e| e.raise())?;
+        if !self.diff_cache.contains_key(&key) {
+            let mut recycled = None;
+            // At most two entries: removing a victim cannot hide a cache-sized
+            // retain/rehash/cleanup loop. The keys compare fixed-size IDs only.
+            if self.diff_cache.len() >= 2 {
+                let other = match kind {
+                    ResourceKind::OldOrSource => self.new.as_ref(),
+                    ResourceKind::NewOrDestination => self.old.as_ref(),
+                };
+                let victim = self
+                    .diff_cache
+                    .keys()
+                    .find(|k| Some(*k) != other)
+                    .map(|k| k.try_clone_controlled(check))
+                    .transpose()?;
+                if let Some(victim) = victim {
+                    // Moving the Vec keeps its admitted backing and pointer live.
+                    // Growth below still uses the ordinary controlled relocation;
+                    // only the other selected resource must remain untouched.
+                    recycled = self
+                        .diff_cache
+                        .remove(&victim)
+                        .and_then(|value| value.buffer.into_buffer());
+                }
+            }
+            let buffer = if id.is_null() {
+                let mut buffer = recycled.or_else(|| self.free_list.pop()).unwrap_or_default();
+                buffer.clear();
+                ResourceBacking::Buffer(buffer)
+            } else {
+                let header = objects
+                    .try_header(&id)?
+                    .ok_or_else(|| message("controlled diff object is missing").raise())?;
+                if header.kind != gix_object::Kind::Blob || header.size > 128 * 1024 * 1024 {
+                    return Err(message("controlled diff blob kind or 128 MiB size limit violated").into());
+                }
+                let size = usize::try_from(header.size).map_err(|_| message("blob size overflow").raise())?;
+                check(Checkpoint {
+                    stage: Stage::Graph,
+                    processed: 0,
+                })
+                .map_err(|e| e.raise())?;
+                if let Some(lookup) = lookup {
+                    // Recycled Vec storage is not needed on the owner path.
+                    // Drop it before acquisition; its registry is reconciled by
+                    // the next complete backing census, never by raw byte address.
+                    drop(recycled);
+                    let owner = lookup(&id)?.ok_or_else(|| message("controlled diff object is missing").raise())?;
+                    check(Checkpoint {
+                        stage: Stage::Graph,
+                        processed: 0,
+                    })
+                    .map_err(|e| e.raise())?;
+                    if owner.id() != id.as_ref()
+                        || owner.kind() != gix_object::Kind::Blob
+                        || owner.as_slice().len() != size
+                    {
+                        return Err(message("controlled diff owner disagrees with its identity or header").into());
+                    }
+                    ResourceBacking::Raw(owner)
+                } else {
+                    let mut buffer = recycled.or_else(|| self.free_list.pop()).unwrap_or_default();
+                    buffer.clear();
+                    try_reserve(&mut buffer, size, check).map_err(|e| e.raise())?;
+                    let reserved_pointer = buffer.as_ptr();
+                    let found = objects
+                        .try_find(&id, &mut buffer)?
+                        .ok_or_else(|| message("controlled diff object is missing").raise())?;
+                    if found.kind != gix_object::Kind::Blob || found.data.len() != size {
+                        return Err(message("controlled diff object disagrees with its header").into());
+                    }
+                    // Find may return bytes borrowed from its own cache instead of
+                    // filling the supplied scratch. Preserve those bytes explicitly.
+                    let replacement = if found.data.as_ptr() != reserved_pointer {
+                        let mut owned = Vec::new();
+                        try_reserve(&mut owned, size, check).map_err(|e| e.raise())?;
+                        for chunk in found.data.chunks(BYTE_CHUNK) {
+                            owned.extend_from_slice(chunk);
+                            check(Checkpoint {
+                                stage: Stage::Copy,
+                                processed: owned.len(),
+                            })
+                            .map_err(|e| e.raise())?;
+                        }
+                        Some(owned)
+                    } else {
+                        None
+                    };
+                    if let Some(owned) = replacement {
+                        buffer = owned;
+                    }
+                    buffer.truncate(size);
+                    ResourceBacking::Buffer(buffer)
+                }
+            };
+            let data = if id.is_null() {
+                None
+            } else {
+                let bytes = buffer.as_slice();
+                let size = bytes.len();
+                let mut binary = self.filter.options.large_file_threshold_bytes != 0
+                    && size as u64 > self.filter.options.large_file_threshold_bytes;
+                for (n, chunk) in bytes[..size.min(8000)].chunks(BYTE_CHUNK).enumerate() {
+                    binary |= chunk.contains(&0);
+                    check(Checkpoint {
+                        stage: Stage::Preprocess,
+                        processed: n * BYTE_CHUNK + chunk.len(),
+                    })
+                    .map_err(|e| e.raise())?;
+                }
+                Some(if binary {
+                    pipeline::Data::Binary { size: size as u64 }
+                } else {
+                    pipeline::Data::Buffer { is_derived: false }
+                })
+            };
+            crate::blob::control::admit_bytes(16 * std::mem::size_of::<(CacheKey, CacheValue)>(), check)
+                .map_err(|e| e.raise())?;
+            self.diff_cache
+                .try_reserve(1)
+                .map_err(|_| message("controlled raw cache allocation failed").raise())?;
+            crate::blob::control::allocated(
+                0,
+                std::ptr::from_ref(&self.diff_cache) as usize,
+                self.diff_cache.capacity() * 2 * std::mem::size_of::<(CacheKey, CacheValue)>() + 64,
+                check,
+            )
+            .map_err(|e| e.raise())?;
+            let stored_key = key.try_clone_controlled(check)?;
+            check(Checkpoint {
+                stage: Stage::Graph,
+                processed: 0,
+            })
+            .map_err(|e| e.raise())?;
+            self.controlled_raw = true;
+            self.diff_cache.insert(
+                stored_key,
+                CacheValue {
+                    buffer,
+                    conversion: pipeline::Outcome {
+                        driver_index: None,
+                        data,
+                    },
+                },
+            );
+        } else {
+            check(Checkpoint {
+                stage: Stage::Graph,
+                processed: 0,
+            })
+            .map_err(|e| e.raise())?;
+            if lookup.is_some()
+                && !id.is_null()
+                && self
+                    .diff_cache
+                    .get(&key)
+                    .is_some_and(|value| matches!(&value.buffer, ResourceBacking::Buffer(_)))
+            {
+                return Err(message(
+                    "controlled diff owner lookup cannot reuse a Vec-backed resource; clear_controlled_raw before switching acquisition modes",
+                ).into());
+            }
+        }
+        *match kind {
+            ResourceKind::OldOrSource => &mut self.old,
+            ResourceKind::NewOrDestination => &mut self.new,
+        } = Some(key);
+        Ok(())
+    }
+
+    /// Release controlled raw resources. Each entry owns one byte allocation,
+    /// not a dictionary of per-line allocations. Stop checks never skip cleanup.
+    pub fn clear_controlled_raw(&mut self, check: &mut crate::blob::control::Check<'_>) {
+        self.old = None;
+        self.new = None;
+        let mut cache = std::mem::take(&mut self.diff_cache);
+        for _value in cache.drain() {
+            let _ = check(crate::blob::control::Checkpoint {
+                stage: crate::blob::control::Stage::Cleanup,
+                processed: 1,
+            });
+        }
+        drop(cache);
+        crate::blob::control::clear_with(&mut self.free_list, check);
+        drop(std::mem::take(&mut self.free_list));
+    }
+
+    /// Borrow verified immutable raw bytes, including binary-classified content.
+    /// Blame treats NUL-containing blobs as byte lines, not as an empty diff.
+    pub fn controlled_raw_buffers(&self) -> Result<(&[u8], &[u8])> {
+        self.validate_controlled_raw()?;
+        Ok((
+            self.controlled_raw_bytes(ResourceKind::OldOrSource)?,
+            self.controlled_raw_bytes(ResourceKind::NewOrDestination)?,
+        ))
+    }
+
+    pub(crate) fn controlled_raw_bytes(&self, kind: ResourceKind) -> Result<&[u8]> {
+        let key = match kind {
+            ResourceKind::OldOrSource => &self.old,
+            ResourceKind::NewOrDestination => &self.new,
+        };
+        let key = key
+            .as_ref()
+            .ok_or_else(|| message("controlled raw resource is unset").raise())?;
+        let value = self
+            .diff_cache
+            .get(key)
+            .ok_or_else(|| message("controlled raw resource is missing").raise())?;
+        Ok(value.buffer.as_slice())
+    }
+
+    /// Enumerate the complete raw cache backing roots, never conversion state.
+    pub fn retain_controlled_backings(
+        &self,
+        check: &mut crate::blob::control::Check<'_>,
+    ) -> std::result::Result<(), crate::blob::control::Cancelled> {
+        use crate::blob::control::{Checkpoint, Stage, retain_vec};
+        if self.diff_cache.capacity() != 0 {
+            check(Checkpoint {
+                stage: Stage::Retain {
+                    address: std::ptr::from_ref(&self.diff_cache) as usize,
+                },
+                processed: 0,
+            })?;
+        }
+        for key in [&self.old, &self.new].into_iter().flatten() {
+            check(Checkpoint {
+                stage: Stage::Retain {
+                    address: key.location.as_ptr() as usize,
+                },
+                processed: 0,
+            })?;
+        }
+        for (key, value) in &self.diff_cache {
+            check(Checkpoint {
+                stage: Stage::Retain {
+                    address: key.location.as_ptr() as usize,
+                },
+                processed: 0,
+            })?;
+            // Raw owners carry their own capacity leases and pins. Reporting
+            // their byte addresses to this arena would double-charge them.
+            if let ResourceBacking::Buffer(buffer) = &value.buffer {
+                retain_vec(buffer, check)?;
+            }
+        }
+        retain_vec(&self.free_list, check)?;
+        for buffer in &self.free_list {
+            retain_vec(buffer, check)?;
+        }
+        Ok(())
+    }
+
     /// Create a new instance with `options`, and a way to `filter` data from the object database to data that is diff-able.
     /// `filter_mode` decides how to do that specifically.
     /// Use `attr_stack` to access attributes pertaining worktree filters and diff settings.
@@ -534,6 +932,7 @@ impl Platform {
             new: None,
             missing_driver_index: [None; 2],
             diff_cache: Default::default(),
+            controlled_raw: false,
             free_list: Vec::with_capacity(2),
             options,
             filter,
@@ -577,6 +976,7 @@ impl Platform {
         kind: ResourceKind,
         objects: &impl gix_object::FindObjectOrHeader, // TODO: make this `dyn` once https://github.com/rust-lang/rust/issues/65991 is stable, then also make tracker.rs `objects` dyn
     ) -> ExnResult<(), set_resource::Error> {
+        self.controlled_raw = false;
         let res = self.set_resource_inner(id, mode, rela_path, kind, objects);
         if res.is_err() {
             *match kind {
@@ -819,8 +1219,12 @@ impl Platform {
         match self.free_list.len().cmp(&diff_cache.len()) {
             Ordering::Less => {
                 let to_take = diff_cache.len() - self.free_list.len();
-                self.free_list
-                    .extend(diff_cache.into_values().map(|v| v.buffer).take(to_take));
+                self.free_list.extend(
+                    diff_cache
+                        .into_values()
+                        .filter_map(|v| v.buffer.into_buffer())
+                        .take(to_take),
+                );
             }
             Ordering::Equal => {}
             Ordering::Greater => {
@@ -829,6 +1233,26 @@ impl Platform {
             }
         }
         self.free_list.len()
+    }
+
+    /// Retain only the currently selected source and destination, plus at most two
+    /// reusable buffers. This bounds history retention while keeping the previous
+    /// source available as the next destination in a reverse history traversal.
+    pub fn retain_current_resources(&mut self) {
+        let old = self.old.as_ref();
+        let new = self.new.as_ref();
+        let free_list = &mut self.free_list;
+        free_list.truncate(2);
+        self.diff_cache.retain(|key, value| {
+            let keep = Some(key) == old || Some(key) == new;
+            if !keep
+                && free_list.len() < 2
+                && let ResourceBacking::Buffer(buffer) = &mut value.buffer
+            {
+                free_list.push(std::mem::take(buffer));
+            }
+            keep
+        });
     }
 }
 
@@ -976,7 +1400,7 @@ impl Platform {
                     key,
                     CacheValue {
                         conversion: out,
-                        buffer: buf,
+                        buffer: ResourceBacking::Buffer(buf),
                     },
                 )
                 .is_none(),

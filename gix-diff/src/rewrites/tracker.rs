@@ -5,7 +5,7 @@
 //! the resulting file matches. Git's merge-specific directory heuristics and break detection
 //! are not part of this tracker.
 
-use gix_error::{Result, message};
+use gix_error::{ErrorExt, Result, message};
 use std::{collections::HashMap, ops::Range};
 
 use bstr::{BStr, ByteSlice};
@@ -14,11 +14,15 @@ use gix_object::tree::{EntryKind, EntryMode};
 
 use crate::{
     Rewrites,
-    blob::ResourceKind,
+    blob::{
+        ResourceKind,
+        control::{self, BYTE_CHUNK, Check, Checkpoint, Stage},
+    },
     rewrites::{
         CopySource, Outcome, Similarity, Tracker,
         similarity::{MAX_SCORE, Signature},
         tracker::visit::SourceKind,
+        work::Work,
     },
     tree::visit::Action,
 };
@@ -142,6 +146,42 @@ pub mod visit {
 
 /// Lifecycle
 impl<T: Change> Tracker<T> {
+    /// Release request-owned tracker scratch. Controlled tree changes are
+    /// scalar metadata; arbitrary user `Change` destructors remain uncontrolled.
+    pub fn clear_with_control(&mut self, check: &mut Check<'_>) {
+        control::clear_with(&mut self.items, check);
+        self.path_backing.clear();
+        let _ = check(Checkpoint {
+            stage: Stage::Cleanup,
+            processed: 0,
+        });
+    }
+    /// Controlled insertion. The service supplies scalar tree changes, not
+    /// arbitrary user `Change` callbacks. Path backing and item growth are
+    /// admitted before allocation; paths are copied in bounded chunks.
+    pub fn push_change_with_control(&mut self, change: T, location: &BStr, check: &mut Check<'_>) -> Result<Option<T>> {
+        let kind = change.kind();
+        if (self.rewrites.copies.is_none() && kind == ChangeKind::Modification) || change.entry_mode().is_tree() {
+            return Ok(Some(change));
+        }
+        if location.len() > 65536 {
+            return Err(message("controlled rename path exceeds 64 KiB metadata limit").into());
+        }
+        let start = self.path_backing.len();
+        control::try_reserve(&mut self.path_backing, location.len(), check).map_err(|e| e.raise())?;
+        control::try_reserve(&mut self.items, 1, check).map_err(|e| e.raise())?;
+        for chunk in location.chunks(BYTE_CHUNK) {
+            self.path_backing.extend_from_slice(chunk);
+            Work(Some(check)).tick(self.path_backing.len())?;
+        }
+        self.items.push(Item {
+            change,
+            path: start..self.path_backing.len(),
+            emitted: false,
+        });
+        Ok(None)
+    }
+
     /// Create a new instance with `rewrites` configuration.
     pub fn new(rewrites: Rewrites) -> Self {
         Tracker {
@@ -207,36 +247,30 @@ impl<T: Change> Tracker<T> {
     #[expect(clippy::too_many_arguments)]
     pub fn emit<PushSourceTreeFn, E>(
         &mut self,
-        mut cb: impl FnMut(visit::Destination<'_, T>, Option<visit::Source<'_, T>>) -> Action,
+        cb: impl FnMut(visit::Destination<'_, T>, Option<visit::Source<'_, T>>) -> Action,
         diff_cache: &mut crate::blob::Platform,
         objects: &impl gix_object::FindObjectOrHeader,
         mut push_source_tree: PushSourceTreeFn,
         context: Context<'_>,
         hints: Option<&dyn RenameHints>,
-        mut on_error: impl FnMut(&BStr, &T, gix_error::Error) -> Result<()>,
+        on_error: impl FnMut(&BStr, &T, gix_error::Error) -> Result<()>,
     ) -> Result<Outcome>
     where
         PushSourceTreeFn: FnMut(&mut dyn FnMut(T, &BStr)) -> std::result::Result<(), E>,
         E: std::error::Error + Send + Sync + 'static,
     {
-        let mut out = Outcome {
-            options: self.rewrites,
-            ..Default::default()
-        };
-        let has_destinations = self.items.iter().any(|item| item.change.kind() == ChangeKind::Addition);
-        if has_destinations {
-            if self
-                .rewrites
-                .copies
-                .is_some_and(|copies| copies.source == CopySource::FromSetOfModifiedFilesAndAllSources)
-            {
-                let mut sources: std::collections::HashSet<_> = self
+        self.emit_inner(
+            cb,
+            diff_cache,
+            objects,
+            |tracker, _| {
+                let mut sources: std::collections::HashSet<_> = tracker
                     .items
                     .iter()
                     .filter(|item| item.change.kind() != ChangeKind::Addition)
                     .map(|item| {
                         (
-                            item.location(&self.path_backing).to_vec(),
+                            item.location(&tracker.path_backing).to_vec(),
                             item.change.id().filter(|id| !id.is_null()).map(ToOwned::to_owned),
                             item.change.entry_mode(),
                         )
@@ -252,28 +286,141 @@ impl<T: Change> Tracker<T> {
                         location.to_vec(),
                         change.id().filter(|id| !id.is_null()).map(ToOwned::to_owned),
                         change.entry_mode(),
-                    )) && self.try_push_change(change, location).is_none()
+                    )) && tracker.try_push_change(change, location).is_none()
                     {
-                        self.items.last_mut().expect("just pushed").emitted = true;
+                        tracker.items.last_mut().expect("just pushed").emitted = true;
                     }
                 })
                 .or_raise(|| {
                     message("Could not obtain exhaustive item set to use as possible sources for copy detection")
-                })?;
+                })
+            },
+            context,
+            hints,
+            on_error,
+            &mut Work::default(),
+        )
+    }
+
+    /// Match and emit controlled raw-object rewrites. The exhaustive-source
+    /// callback is fallible at each pushed entry, unlike the legacy callback.
+    /// It must propagate that failure immediately and control its tree traversal.
+    pub fn emit_with_control<PushSourceTreeFn, E>(
+        &mut self,
+        cb: impl FnMut(visit::Destination<'_, T>, Option<visit::Source<'_, T>>) -> Action,
+        diff_cache: &mut crate::blob::Platform,
+        objects: &impl gix_object::FindObjectOrHeader,
+        mut push_source_tree: PushSourceTreeFn,
+        check: &mut Check<'_>,
+    ) -> Result<Outcome>
+    where
+        PushSourceTreeFn: FnMut(&mut dyn FnMut(T, &BStr) -> Result) -> std::result::Result<(), E>,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        diff_cache.validate_controlled_raw()?;
+        let result = self.emit_inner(
+            cb,
+            diff_cache,
+            objects,
+            |tracker, work| {
+                push_source_tree(&mut |change, location| {
+                    assert_eq!(
+                        change.kind(),
+                        ChangeKind::Modification,
+                        "copy sources must be modifications"
+                    );
+                    let check = work.0.as_deref_mut().expect("controlled source scan");
+                    if tracker.push_change_with_control(change, location, check)?.is_none() {
+                        tracker.items.last_mut().expect("just pushed").emitted = true;
+                    }
+                    Ok(())
+                })
+                .or_raise(|| message("Could not obtain exhaustive sources for copy detection"))?;
+                tracker.deduplicate_sources(work)
+            },
+            Context::default(),
+            None,
+            |_, _, err| Err(err),
+            &mut Work(Some(check)),
+        );
+        self.clear_with_control(check);
+        diff_cache.clear_controlled_raw(check);
+        result
+    }
+
+    // Exhaustive sources are synthetic modifications. Keep real changes and
+    // only one synthetic source per (path, id, mode) absent from the real set.
+    fn deduplicate_sources(&mut self, work: &mut Work<'_, '_>) -> Result {
+        let backing = &self.path_backing;
+        let key = |item: &Item<T>| {
+            (
+                item.location(backing),
+                item.change.id().filter(|id| !id.is_null()).map(ToOwned::to_owned),
+                item.change.entry_mode(),
+            )
+        };
+        work.sort_by(&mut self.items, |a, b| {
+            key(a).cmp(&key(b)).then_with(|| a.emitted.cmp(&b.emitted))
+        })?;
+        let mut previous = None;
+        work.retain(&mut self.items, |item| {
+            if item.change.kind() == ChangeKind::Addition {
+                return true;
             }
-            self.sort_items_by_id_and_location();
-            let pairs = self.find_file_renames(&mut out, diff_cache, objects, context, hints, &mut on_error)?;
-            if self.emit_pairs(&pairs, &mut cb).is_break() {
-                self.items.clear();
-                self.path_backing.clear();
+            let current = key(item);
+            let keep = !item.emitted || previous != Some(current);
+            previous = Some(current);
+            keep
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn emit_inner(
+        &mut self,
+        mut cb: impl FnMut(visit::Destination<'_, T>, Option<visit::Source<'_, T>>) -> Action,
+        diff_cache: &mut crate::blob::Platform,
+        objects: &impl gix_object::FindObjectOrHeader,
+        collect_sources: impl FnOnce(&mut Self, &mut Work<'_, '_>) -> Result,
+        context: Context<'_>,
+        hints: Option<&dyn RenameHints>,
+        mut on_error: impl FnMut(&BStr, &T, gix_error::Error) -> Result<()>,
+        work: &mut Work<'_, '_>,
+    ) -> Result<Outcome> {
+        let mut out = Outcome {
+            options: self.rewrites,
+            ..Default::default()
+        };
+        let mut has_destinations = false;
+        for (idx, item) in self.items.iter().enumerate() {
+            work.tick(idx + 1)?;
+            if item.change.kind() == ChangeKind::Addition {
+                has_destinations = true;
+                break;
+            }
+        }
+        if has_destinations {
+            if self
+                .rewrites
+                .copies
+                .is_some_and(|copies| copies.source == CopySource::FromSetOfModifiedFilesAndAllSources)
+            {
+                collect_sources(self, work)?;
+            }
+            self.sort_items_by_id_and_location(work)?;
+            let pairs = self.find_file_renames(&mut out, diff_cache, objects, context, hints, &mut on_error, work)?;
+            if self.emit_pairs(&pairs, &mut cb, work)?.is_break() {
+                if work.0.is_none() {
+                    self.items.clear();
+                    self.path_backing.clear();
+                }
                 return Ok(out);
             }
         }
 
-        self.items.retain(|item| !item.emitted);
-        self.items
-            .sort_by(|a, b| a.location(&self.path_backing).cmp(b.location(&self.path_backing)));
-        for item in self.items.drain(..) {
+        work.retain(&mut self.items, |item| !item.emitted)?;
+        work.sort_paths(&mut self.items, |item| item.location(&self.path_backing))?;
+        for (idx, item) in self.items.drain(..).enumerate() {
+            work.tick(idx + 1)?;
             if cb(
                 visit::Destination {
                     location: item.location(&self.path_backing),
@@ -299,23 +446,19 @@ impl<T: Change> Tracker<T> {
     /// the parallel dirwalk and index-traversal threads leave nondeterministic
     /// (see <https://github.com/GitoxideLabs/gitoxide/issues/1832>). Items that compare equal
     /// have the same matching inputs.
-    fn sort_items_by_id_and_location(&mut self) {
-        self.items.sort_by(|a, b| {
+    fn sort_items_by_id_and_location(&mut self, work: &mut Work<'_, '_>) -> Result {
+        work.sort_by(&mut self.items, |a, b| {
             a.change
                 .id()
                 .cmp(&b.change.id())
                 .then_with(|| a.location(&self.path_backing).cmp(b.location(&self.path_backing)))
                 .then_with(|| a.change.kind().cmp(&b.change.kind()))
                 .then_with(|| a.change.entry_mode().cmp(&b.change.entry_mode()))
-        });
+        })
     }
 
-    fn path_order(&self, indices: &mut [usize]) {
-        indices.sort_by(|&a, &b| {
-            self.items[a]
-                .location(&self.path_backing)
-                .cmp(self.items[b].location(&self.path_backing))
-        });
+    fn path_order(&self, indices: &mut [usize], work: &mut Work<'_, '_>) -> Result {
+        work.sort_paths(indices, |&idx| self.items[idx].location(&self.path_backing))
     }
 
     fn track_item(&self, item: &Item<T>) -> bool {
@@ -333,15 +476,20 @@ impl<T: Change> Tracker<T> {
         used: &[bool],
         copies: bool,
         all_sources_used: bool,
-    ) -> Option<usize> {
+        work: &mut Work<'_, '_>,
+    ) -> Result<Option<usize>> {
         let item = &self.items[dst];
-        let object_id = item.change.id().filter(|id| !id.is_null())?;
+        let Some(object_id) = item.change.id().filter(|id| !id.is_null()) else {
+            return Ok(None);
+        };
         let start = sources_by_id.partition_point(|&idx| self.items[idx].change.id() < Some(object_id));
         let end = sources_by_id.partition_point(|&idx| self.items[idx].change.id() <= Some(object_id));
         let mut best = None;
         let mut checked = 0;
-        for &src in &sources_by_id[start..end] {
+        work.poll(Stage::RenameCandidate, 0)?;
+        for (idx, &src) in sources_by_id[start..end].iter().enumerate() {
             let candidate = &self.items[src];
+            work.poll(Stage::RenameCandidate, idx + 1)?;
             if (used[src] && !copies) || !candidate.entry_mode_compatible(item.change.entry_mode()) {
                 continue;
             }
@@ -360,9 +508,10 @@ impl<T: Change> Tracker<T> {
                 break;
             }
         }
-        best.map(|(src, _)| src)
+        Ok(best.map(|(src, _)| src))
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn find_file_renames(
         &mut self,
         out: &mut Outcome,
@@ -371,31 +520,32 @@ impl<T: Change> Tracker<T> {
         context: Context<'_>,
         hints: Option<&dyn RenameHints>,
         on_error: &mut impl FnMut(&BStr, &T, gix_error::Error) -> Result<()>,
+        work: &mut Work<'_, '_>,
     ) -> Result<Vec<Candidate>> {
         let copies = self.rewrites.copies.is_some();
-        let mut sources: Vec<_> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, item)| {
-                (self.track_item(item)
-                    && match item.change.kind() {
-                        ChangeKind::Deletion => !item.emitted || copies,
-                        ChangeKind::Modification => copies,
-                        ChangeKind::Addition => false,
-                    })
-                .then_some(idx)
-            })
-            .collect();
-        let mut destinations: Vec<_> = self
-            .items
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, item)| {
-                (!item.emitted && item.change.kind() == ChangeKind::Addition && self.track_item(item)).then_some(idx)
-            })
-            .collect();
-        self.path_order(&mut destinations);
+        let mut sources = Vec::new();
+        let mut destinations = Vec::new();
+        let mut used = Vec::new();
+        work.reserve(&mut used, self.items.len())?;
+        let mut unused_sources = 0;
+        for (idx, item) in self.items.iter().enumerate() {
+            work.tick(idx + 1)?;
+            let kind = item.change.kind();
+            used.push(item.emitted || kind == ChangeKind::Modification);
+            if !self.track_item(item) {
+                continue;
+            }
+            match kind {
+                ChangeKind::Deletion if !item.emitted || copies => {
+                    work.push(&mut sources, idx)?;
+                    unused_sources += usize::from(!used[idx]);
+                }
+                ChangeKind::Modification if copies => work.push(&mut sources, idx)?,
+                ChangeKind::Addition if !item.emitted => work.push(&mut destinations, idx)?,
+                _ => {}
+            }
+        }
+        self.path_order(&mut destinations, work)?;
         if !context.destination_order.is_empty() {
             let order: std::collections::HashMap<_, _> = context
                 .destination_order
@@ -410,15 +560,10 @@ impl<T: Change> Tracker<T> {
                     .unwrap_or(usize::MAX)
             });
         }
-        let mut used: Vec<_> = self
-            .items
-            .iter()
-            .map(|item| item.emitted || item.change.kind() == ChangeKind::Modification)
-            .collect();
-        let mut matches = vec![None; self.items.len()];
-        let mut unused_sources = sources.iter().filter(|&&src| !used[src]).count();
+        let mut matches = work.collect(std::iter::repeat_n(None, self.items.len()))?;
         for &dst in &destinations {
-            if let Some(src) = self.exact_source(&sources, dst, &used, copies, unused_sources == 0) {
+            work.tick(dst + 1)?;
+            if let Some(src) = self.exact_source(&sources, dst, &used, copies, unused_sources == 0, work)? {
                 matches[dst] = Some(Candidate {
                     src,
                     dst,
@@ -439,207 +584,249 @@ impl<T: Change> Tracker<T> {
             .copies
             .map_or(MAX_SCORE, |copies| minimum_score(copies.percentage));
         if rename_score < MAX_SCORE || copy_score < MAX_SCORE {
-            self.path_order(&mut sources);
-            let mut signatures: Vec<_> = (0..self.items.len()).map(|_| SimilarityData::default()).collect();
-            if !copies {
-                sources.retain(|&src| !used[src]);
-                // Git reserves basename pairs at a stricter threshold before checking the matrix limit.
-                let location = |idx: usize| self.items[idx].location(&self.path_backing);
-                let source_names = self.unique_basenames(sources.iter().copied());
-                let destination_names =
-                    self.unique_basenames(destinations.iter().copied().filter(|&dst| matches[dst].is_none()));
-                let basename_score = rename_score + (MAX_SCORE - rename_score) / 2;
-                let mut directory_guesses = None;
-                for &src in &sources {
-                    let (parent, name) = split_parent(location(src));
-                    let Some(&destination) = destination_names.get(name) else {
-                        continue;
-                    };
-                    let dst = match destination {
-                        Some(dst) if source_names.get(name) == Some(&Some(src)) => Some(dst),
-                        _ => hints.and_then(|hints| {
-                            let (guesses, by_path) = directory_guesses.get_or_insert_with(|| {
-                                let exact: Vec<_> = destinations
-                                    .iter()
-                                    .filter_map(|&dst| matches[dst].filter(|pair| pair.exact))
-                                    .map(|pair| (location(pair.src), location(pair.dst)))
-                                    .collect();
-                                let guesses = hints.basename_destination_dirs(&exact);
-                                let by_path: HashMap<_, _> = destinations
-                                    .iter()
-                                    .copied()
-                                    .filter(|&dst| matches[dst].is_none() && !guesses.is_empty())
-                                    .map(|dst| (location(dst), dst))
-                                    .collect();
-                                (guesses, by_path)
+            self.path_order(&mut sources, work)?;
+            let mut signatures = work.collect((0..self.items.len()).map(|_| SimilarityData::default()))?;
+            let mut span_indices = Vec::new();
+            let result = (|| -> Result {
+                if !copies {
+                    work.retain(&mut sources, |&src| !used[src])?;
+                    // Git reserves basename pairs at a stricter threshold before checking the matrix limit.
+                    let location = |idx: usize| self.items[idx].location(&self.path_backing);
+                    let source_names = self.unique_basenames(&sources, |_| true, work)?;
+                    let destination_names = self.unique_basenames(&destinations, |dst| matches[dst].is_none(), work)?;
+                    let basename_score = rename_score + (MAX_SCORE - rename_score) / 2;
+                    let mut directory_guesses = None;
+                    for &src in &sources {
+                        work.tick(src + 1)?;
+                        let (parent, name) = split_parent(location(src));
+                        let Some(destination) = destination_names.get(name) else {
+                            continue;
+                        };
+                        let dst = match destination {
+                            Some(dst) if source_names.get(name) == Some(Some(src)) => Some(dst),
+                            _ => hints.and_then(|hints| {
+                                let (guesses, by_path) = directory_guesses.get_or_insert_with(|| {
+                                    let exact: Vec<_> = destinations
+                                        .iter()
+                                        .filter_map(|&dst| matches[dst].filter(|pair| pair.exact))
+                                        .map(|pair| (location(pair.src), location(pair.dst)))
+                                        .collect();
+                                    let guesses = hints.basename_destination_dirs(&exact);
+                                    let by_path: HashMap<_, _> = destinations
+                                        .iter()
+                                        .copied()
+                                        .filter(|&dst| matches[dst].is_none() && !guesses.is_empty())
+                                        .map(|dst| (location(dst), dst))
+                                        .collect();
+                                    (guesses, by_path)
+                                });
+                                let &directory = guesses.get(parent)?;
+                                let mut guessed_path = directory.to_owned();
+                                guessed_path.push(b'/');
+                                guessed_path.extend_from_slice(name);
+                                by_path.get(guessed_path.as_bstr()).copied()
+                            }),
+                        };
+                        if let Some(dst) = dst
+                            && matches[dst].is_none()
+                            && let Some(score) = self.estimate_similarity(
+                                src,
+                                dst,
+                                basename_score,
+                                &mut signatures,
+                                &mut span_indices,
+                                work,
+                                on_error,
+                                out,
+                                diff_cache,
+                                objects,
+                            )?
+                            && score >= basename_score
+                        {
+                            matches[dst] = Some(Candidate {
+                                src,
+                                dst,
+                                score,
+                                name_score: true,
+                                exact: false,
+                                eligible: true,
                             });
-                            let &directory = guesses.get(parent)?;
-                            let mut guessed_path = directory.to_owned();
-                            guessed_path.push(b'/');
-                            guessed_path.extend_from_slice(name);
-                            by_path.get(guessed_path.as_bstr()).copied()
-                        }),
-                    };
-                    if let Some(dst) = dst
-                        && matches[dst].is_none()
-                        && let Some(score) = self.estimate_similarity(
-                            src,
-                            dst,
-                            basename_score,
-                            &mut signatures,
-                            on_error,
-                            out,
-                            diff_cache,
-                            objects,
-                        )?
-                        && score >= basename_score
-                    {
-                        matches[dst] = Some(Candidate {
-                            src,
-                            dst,
-                            score,
-                            name_score: true,
-                            exact: false,
-                            eligible: true,
-                        });
-                        used[src] = true;
-                    }
-                }
-                sources.retain(|&src| !used[src]);
-                if let Some(hints) = hints.filter(|_| !sources.is_empty()) {
-                    let matched: Vec<_> = matches
-                        .iter()
-                        .flatten()
-                        .map(|pair| (location(pair.src), location(pair.dst)))
-                        .collect();
-                    let mut remaining: Vec<_> = sources.iter().map(|&src| (location(src), true)).collect();
-                    hints.filter_inexact_sources(&matched, &mut remaining);
-                    let mut keep = remaining.into_iter().map(|(_, keep)| keep);
-                    sources.retain(|_| keep.next().expect("each remaining source has a keep flag"));
-                }
-            }
-            sources.retain(|&src| {
-                if used[src] {
-                    copy_score < MAX_SCORE
-                } else {
-                    rename_score < MAX_SCORE
-                }
-            });
-            let destinations: Vec<_> = destinations
-                .iter()
-                .copied()
-                .filter(|&dst| matches[dst].is_none())
-                .collect();
-            let mut limited =
-                self.rewrites.limit != 0 && limit_is_exceeded(sources.len(), destinations.len(), self.rewrites.limit);
-            if limited {
-                let permutations = sources.len().saturating_mul(destinations.len());
-                if copies {
-                    out.num_similarity_checks_skipped_for_copy_tracking_due_to_limit = permutations;
-                    if self
-                        .rewrites
-                        .copies
-                        .is_some_and(|copies| copies.source == CopySource::FromSetOfModifiedFilesAndAllSources)
-                    {
-                        let modified: Vec<_> = sources
-                            .iter()
-                            .copied()
-                            .filter(|&src| {
-                                !(self.items[src].emitted && self.items[src].change.kind() == ChangeKind::Modification)
-                            })
-                            .collect();
-                        if !limit_is_exceeded(modified.len(), destinations.len(), self.rewrites.limit) {
-                            sources = modified;
-                            limited = false;
+                            used[src] = true;
                         }
                     }
-                } else {
-                    out.num_similarity_checks_skipped_for_rename_tracking_due_to_limit = permutations;
+                    work.retain(&mut sources, |&src| !used[src])?;
+                    if let Some(hints) = hints.filter(|_| !sources.is_empty()) {
+                        let matched: Vec<_> = matches
+                            .iter()
+                            .flatten()
+                            .map(|pair| (location(pair.src), location(pair.dst)))
+                            .collect();
+                        let mut remaining: Vec<_> = sources.iter().map(|&src| (location(src), true)).collect();
+                        hints.filter_inexact_sources(&matched, &mut remaining);
+                        let mut keep = remaining.into_iter().map(|(_, keep)| keep);
+                        sources.retain(|_| keep.next().expect("each remaining source has a keep flag"));
+                    }
                 }
-            }
-            if !limited {
-                let mut matrix = Vec::with_capacity(destinations.len().saturating_mul(4));
-                for &dst in &destinations {
-                    let mut best = [None; 4];
-                    for &src in &sources {
-                        let threshold = if used[src] {
-                            copy_score
-                        } else if copies {
-                            rename_score.min(copy_score)
-                        } else {
-                            rename_score
-                        };
-                        let score = self.estimate_similarity(
-                            src,
-                            dst,
-                            threshold,
-                            &mut signatures,
-                            on_error,
-                            out,
-                            diff_cache,
-                            objects,
-                        )?;
-                        // Git inserts even rejected (zero-score) and below-threshold comparisons. They affect
-                        // which slots later candidates replace, and thus the stable ordering of equal scores.
-                        let candidate = Candidate {
-                            src,
-                            dst,
-                            score: score.unwrap_or_default(),
-                            exact: false,
-                            eligible: score.is_some_and(|score| score >= threshold),
-                            name_score: filename(self.items[src].location(&self.path_backing))
-                                == filename(self.items[dst].location(&self.path_backing)),
-                        };
-                        let mut worst = 0;
-                        for idx in 1..best.len() {
-                            if candidate_rank(best[idx]) < candidate_rank(best[worst]) {
-                                worst = idx;
+                work.retain(&mut sources, |&src| {
+                    if used[src] {
+                        copy_score < MAX_SCORE
+                    } else {
+                        rename_score < MAX_SCORE
+                    }
+                })?;
+                let mut destinations = work.collect(destinations.iter().copied())?;
+                work.retain(&mut destinations, |&dst| matches[dst].is_none())?;
+                let mut limited = self.rewrites.limit != 0
+                    && limit_is_exceeded(sources.len(), destinations.len(), self.rewrites.limit);
+                if limited {
+                    let permutations = sources.len().saturating_mul(destinations.len());
+                    if copies {
+                        out.num_similarity_checks_skipped_for_copy_tracking_due_to_limit = permutations;
+                        if self
+                            .rewrites
+                            .copies
+                            .is_some_and(|copies| copies.source == CopySource::FromSetOfModifiedFilesAndAllSources)
+                        {
+                            let mut modified = work.collect(sources.iter().copied())?;
+                            work.retain(&mut modified, |&src| {
+                                !(self.items[src].emitted && self.items[src].change.kind() == ChangeKind::Modification)
+                            })?;
+                            if !limit_is_exceeded(modified.len(), destinations.len(), self.rewrites.limit) {
+                                sources = modified;
+                                limited = false;
                             }
                         }
-                        if candidate_rank(Some(candidate)) > candidate_rank(best[worst]) {
-                            best[worst] = Some(candidate);
+                    } else {
+                        out.num_similarity_checks_skipped_for_rename_tracking_due_to_limit = permutations;
+                    }
+                }
+                if !limited {
+                    let mut matrix = Vec::new();
+                    work.reserve(&mut matrix, destinations.len().saturating_mul(sources.len().min(4)))?;
+                    for &dst in &destinations {
+                        work.poll(Stage::RenameCandidate, 0)?;
+                        let mut best = [None; 4];
+                        for (idx, &src) in sources.iter().enumerate() {
+                            work.poll(Stage::RenameCandidate, idx + 1)?;
+                            let threshold = if used[src] {
+                                copy_score
+                            } else if copies {
+                                rename_score.min(copy_score)
+                            } else {
+                                rename_score
+                            };
+                            let score = self.estimate_similarity(
+                                src,
+                                dst,
+                                threshold,
+                                &mut signatures,
+                                &mut span_indices,
+                                work,
+                                on_error,
+                                out,
+                                diff_cache,
+                                objects,
+                            )?;
+                            // Git inserts even rejected (zero-score) and below-threshold comparisons. They affect
+                            // which slots later candidates replace, and thus the stable ordering of equal scores.
+                            let candidate = Candidate {
+                                src,
+                                dst,
+                                score: score.unwrap_or_default(),
+                                exact: false,
+                                eligible: score.is_some_and(|score| score >= threshold),
+                                name_score: filename(self.items[src].location(&self.path_backing))
+                                    == filename(self.items[dst].location(&self.path_backing)),
+                            };
+                            let mut worst = 0;
+                            for idx in 1..best.len() {
+                                if candidate_rank(best[idx]) < candidate_rank(best[worst]) {
+                                    worst = idx;
+                                }
+                            }
+                            if candidate_rank(Some(candidate)) > candidate_rank(best[worst]) {
+                                best[worst] = Some(candidate);
+                            }
                         }
+                        matrix.extend(best.into_iter().flatten().filter(|candidate| candidate.eligible));
                     }
-                    matrix.extend(best.into_iter().flatten().filter(|candidate| candidate.eligible));
-                }
-                matrix.sort_by_key(|candidate| std::cmp::Reverse((candidate.score, candidate.name_score)));
-                for candidate in &matrix {
-                    if candidate.score >= rename_score && !used[candidate.src] && matches[candidate.dst].is_none() {
-                        matches[candidate.dst] = Some(*candidate);
-                        used[candidate.src] = true;
-                    }
-                }
-                if copies {
-                    for candidate in matrix {
-                        if candidate.score >= copy_score
-                            && (used[candidate.src] || candidate.score >= rename_score)
-                            && matches[candidate.dst].is_none()
-                        {
-                            matches[candidate.dst] = Some(candidate);
+                    work.sort_by(&mut matrix, |a, b| {
+                        (b.score, b.name_score).cmp(&(a.score, a.name_score))
+                    })?;
+                    for candidate in &matrix {
+                        work.tick(candidate.dst + 1)?;
+                        if candidate.score >= rename_score && !used[candidate.src] && matches[candidate.dst].is_none() {
+                            matches[candidate.dst] = Some(*candidate);
                             used[candidate.src] = true;
                         }
                     }
+                    if copies {
+                        for candidate in matrix {
+                            work.tick(candidate.dst + 1)?;
+                            if candidate.score >= copy_score
+                                && (used[candidate.src] || candidate.score >= rename_score)
+                                && matches[candidate.dst].is_none()
+                            {
+                                matches[candidate.dst] = Some(candidate);
+                                used[candidate.src] = true;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Some(check) = work.0.as_deref_mut() {
+                // All controlled load errors abort. Release even a partial set
+                // of signatures in bounded batches before propagating a stop.
+                control::clear_with(&mut signatures, check);
+            } else {
+                for (item, data) in self.items.iter_mut().zip(signatures) {
+                    item.emitted |= data.failed;
                 }
             }
-            for (item, data) in self.items.iter_mut().zip(signatures) {
-                item.emitted |= data.failed;
+            result?;
+        }
+        let mut pairs = Vec::new();
+        for dst in destinations {
+            work.tick(dst + 1)?;
+            if let Some(pair) = matches[dst] {
+                work.push(&mut pairs, pair)?;
             }
         }
-        Ok(destinations.into_iter().filter_map(|dst| matches[dst]).collect())
+        Ok(pairs)
     }
 
     fn unique_basenames(
         &self,
-        indices: impl Iterator<Item = usize>,
-    ) -> std::collections::HashMap<&BStr, Option<usize>> {
-        let mut names = std::collections::HashMap::new();
-        for idx in indices {
-            names
-                .entry(filename(self.items[idx].location(&self.path_backing)))
-                .and_modify(|index| *index = None)
-                .or_insert(Some(idx));
+        indices: &[usize],
+        include: impl Fn(usize) -> bool,
+        work: &mut Work<'_, '_>,
+    ) -> Result<Basenames<'_>> {
+        let mut names = if work.0.is_some() {
+            Basenames::Sorted(Vec::new())
+        } else {
+            Basenames::Hashed(HashMap::new())
+        };
+        for &idx in indices {
+            work.tick(idx + 1)?;
+            if !include(idx) {
+                continue;
+            }
+            let name = filename(self.items[idx].location(&self.path_backing));
+            match &mut names {
+                Basenames::Sorted(entries) => work.push(entries, (name, idx))?,
+                Basenames::Hashed(entries) => {
+                    entries
+                        .entry(name)
+                        .and_modify(|index| *index = None)
+                        .or_insert(Some(idx));
+                }
+            }
         }
-        names
+        if let Basenames::Sorted(entries) = &mut names {
+            work.sort_paths(entries, |entry| entry.0)?;
+        }
+        Ok(names)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -649,6 +836,8 @@ impl<T: Change> Tracker<T> {
         dst: usize,
         minimum_score: u16,
         signatures: &mut [SimilarityData],
+        span_indices: &mut Vec<u32>,
+        work: &mut Work<'_, '_>,
         on_error: &mut impl FnMut(&BStr, &T, gix_error::Error) -> Result<()>,
         out: &mut Outcome,
         diff_cache: &mut crate::blob::Platform,
@@ -664,7 +853,16 @@ impl<T: Change> Tracker<T> {
             }
             let item = &self.items[idx];
             let path = item.location(&self.path_backing);
-            let result = cached.load(&item.change, path, kind, need_signature, diff_cache, objects);
+            let result = cached.load(
+                &item.change,
+                path,
+                kind,
+                need_signature,
+                diff_cache,
+                objects,
+                span_indices,
+                work,
+            );
             if let Err(err) = result {
                 on_error(path, &item.change, err)?;
                 cached.failed = true;
@@ -701,7 +899,7 @@ impl<T: Change> Tracker<T> {
         Ok(Some(if source.size() == 0 && destination.size() == 0 {
             MAX_SCORE
         } else {
-            source.similarity(destination)
+            source.try_similarity(destination, work)?
         }))
     }
 
@@ -709,18 +907,21 @@ impl<T: Change> Tracker<T> {
         &mut self,
         pairs: &[Candidate],
         cb: &mut impl FnMut(visit::Destination<'_, T>, Option<visit::Source<'_, T>>) -> Action,
-    ) -> Action {
+        work: &mut Work<'_, '_>,
+    ) -> Result<Action> {
         if pairs.is_empty() {
-            return std::ops::ControlFlow::Continue(());
+            return Ok(Action::Continue(()));
         }
         // Git labels the last destination of a removed source a rename, and earlier uses copies.
-        let mut last_destination = vec![None; self.items.len()];
+        let mut last_destination = work.collect(std::iter::repeat_n(None, self.items.len()))?;
         for pair in pairs {
+            work.tick(pair.dst + 1)?;
             if !self.items[pair.src].emitted && pair.score >= minimum_score(self.rewrites.percentage) {
                 last_destination[pair.src] = Some(pair.dst);
             }
         }
         for pair in pairs {
+            work.tick(pair.dst + 1)?;
             let kind = if self.items[pair.src].change.kind() == ChangeKind::Deletion
                 && last_destination[pair.src] == Some(pair.dst)
             {
@@ -729,9 +930,11 @@ impl<T: Change> Tracker<T> {
                 SourceKind::Copy
             };
             let similarity = (!pair.exact).then_some(Similarity(pair.score));
-            self.emit_pair(pair.src, pair.dst, kind, similarity, cb)?;
+            if self.emit_pair(pair.src, pair.dst, kind, similarity, cb).is_break() {
+                return Ok(Action::Break(()));
+            }
         }
-        std::ops::ControlFlow::Continue(())
+        Ok(Action::Continue(()))
     }
 
     fn emit_pair(
@@ -766,6 +969,25 @@ impl<T: Change> Tracker<T> {
     }
 }
 
+enum Basenames<'a> {
+    Hashed(HashMap<&'a BStr, Option<usize>>),
+    Sorted(Vec<(&'a BStr, usize)>),
+}
+
+impl Basenames<'_> {
+    /// Distinguish an absent name from a non-unique one for merge hints.
+    fn get(&self, name: &BStr) -> Option<Option<usize>> {
+        match self {
+            Self::Hashed(names) => names.get(name).copied(),
+            Self::Sorted(names) => {
+                let idx = names.partition_point(|entry| entry.0 < name);
+                let &(found, item) = names.get(idx)?;
+                (found == name).then(|| names.get(idx + 1).is_none_or(|entry| entry.0 != name).then_some(item))
+            }
+        }
+    }
+}
+
 fn filename(path: &BStr) -> &BStr {
     split_parent(path).1
 }
@@ -794,6 +1016,7 @@ struct SimilarityData {
 }
 
 impl SimilarityData {
+    #[expect(clippy::too_many_arguments)]
     fn load(
         &mut self,
         change: &impl Change,
@@ -802,14 +1025,32 @@ impl SimilarityData {
         need_signature: bool,
         diff_cache: &mut crate::blob::Platform,
         objects: &impl gix_object::FindObjectOrHeader,
+        span_indices: &mut Vec<u32>,
+        work: &mut Work<'_, '_>,
     ) -> Result<()> {
         if self.size.is_none() {
             self.size = diff_cache.similarity_size(change.id(), kind, objects)?;
         }
         // Worktree sizes are only comparable after applying clean filters.
         if need_signature || self.size.is_none() {
-            let signature =
-                diff_cache.similarity_signature(change.id(), change.entry_mode().kind(), path, kind, objects)?;
+            let signature = if let Some(check) = work.0.as_deref_mut() {
+                let Some(id) = change.id().filter(|id| !id.is_null()) else {
+                    self.signature = Some(None);
+                    return Ok(());
+                };
+                diff_cache.set_resource_controlled_raw(
+                    id.to_owned(),
+                    change.entry_mode().kind(),
+                    path,
+                    kind,
+                    objects,
+                    check,
+                )?;
+                let bytes = diff_cache.controlled_raw_bytes(kind)?;
+                Some(Signature::from_raw(bytes, span_indices, work)?)
+            } else {
+                diff_cache.similarity_signature(change.id(), change.entry_mode().kind(), path, kind, objects)?
+            };
             self.size = signature.as_ref().map(|s| s.size() as u64);
             self.signature = Some(signature);
         }

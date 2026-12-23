@@ -4,7 +4,7 @@ use gix_error::Result;
 use gix_object::TreeRefIter;
 
 use super::{Action, ChangeRef, Options, directories::Directories};
-use crate::{rewrites, rewrites::tracker, tree::Error};
+use crate::{rewrites, rewrites::work::Work, tree::Error};
 
 /// Call `for_each` repeatedly with all changes that are needed to convert `lhs` to `rhs`.
 /// Provide a `resource_cache` to speed up obtaining blobs for similarity checks.
@@ -112,37 +112,15 @@ where
             None => return Ok(None),
         };
 
-        self.directories.index_paths();
+        let mut work = Work::default();
+        self.directories.index_paths(&mut work)?;
         let mut cancelled = false;
         let outcome = tracked.emit(
             |dest, source| {
-                let change = match source {
-                    Some(source) => {
-                        if source.kind == tracker::visit::SourceKind::Rename {
-                            self.directories.record_rename(source.location, dest.location);
-                        }
-                        let (oid, mode) = dest.change.oid_and_entry_mode();
-                        ChangeRef::Rewrite {
-                            source_location: source.location,
-                            source_entry_mode: source.entry_mode,
-                            source_id: match source.change {
-                                crate::tree::visit::Change::Modification { previous_oid, .. } => *previous_oid,
-                                change => change.oid_and_entry_mode().0.to_owned(),
-                            },
-                            source_relation: source.change.relation(),
-                            entry_mode: mode,
-                            id: oid.to_owned(),
-                            relation: dest.change.relation(),
-                            similarity: source.similarity,
-                            location: dest.location,
-                            copy: match source.kind {
-                                tracker::visit::SourceKind::Rename => false,
-                                tracker::visit::SourceKind::Copy => true,
-                            },
-                        }
-                    }
-                    None => ChangeRef::from_tree_change(&dest.change, dest.location),
-                };
+                let change = self
+                    .directories
+                    .change(dest, source, &mut work)
+                    .expect("ordinary directory tracking is infallible");
                 let action = Self::emit_change(change, self.location, &mut self.visit, &mut self.err);
                 cancelled = action.is_break();
                 action
@@ -159,9 +137,10 @@ where
             |_, _, err| Err(err),
         )?;
         if !cancelled {
-            let _ = self
-                .directories
-                .emit(|change| Self::emit_change(change, self.location, &mut self.visit, &mut self.err));
+            self.directories.emit(
+                |change| Self::emit_change(change, self.location, &mut self.visit, &mut self.err),
+                &mut work,
+            )?;
         }
         Ok(Some(outcome))
     }
@@ -191,7 +170,9 @@ where
     fn visit(&mut self, change: crate::tree::visit::Change) -> crate::tree::visit::Action {
         let change = match self.tracked.as_mut() {
             Some(_) if change.entry_mode().is_tree() => {
-                self.directories.push(change.clone(), self.recorder.path());
+                self.directories
+                    .push(change.clone(), self.recorder.path(), &mut Work::default())
+                    .expect("ordinary directory tracking is infallible");
                 if !matches!(change, crate::tree::visit::Change::Modification { .. }) {
                     return std::ops::ControlFlow::Continue(());
                 }

@@ -1,5 +1,12 @@
 use std::collections::HashMap;
 
+use gix_error::Result;
+
+use super::work::Work;
+use crate::blob::control::{BYTE_CHUNK, Stage};
+
+const HASH_SPACE: u32 = 107_927;
+
 pub(crate) const MAX_SCORE: u16 = super::Similarity::MAX_SCORE;
 
 /// An order-independent byte-span signature for Git-style rename/copy similarity (`diffcore-delta.c`).
@@ -20,7 +27,7 @@ pub(crate) const MAX_SCORE: u16 = super::Similarity::MAX_SCORE;
 /// * For each hash, sum the byte lengths of all spans with that hash, not their number of occurrences.
 ///   Store these totals sorted by hash, along with the input's original size before CRLF normalization.
 ///
-/// [`similarity()`](Self::similarity) intersects these byte counts to obtain a score. Span order is
+/// [`try_similarity()`](Self::try_similarity) intersects these byte counts to obtain a score. Span order is
 /// deliberately discarded: rearranging complete spans can still score 100%. Hash collisions also
 /// count as shared bytes without checking the original content, so even 100% is not proof of equality.
 /// This byte-count histogram is distinct from the Histogram *diff algorithm*, which finds an ordered
@@ -37,9 +44,68 @@ pub(crate) struct Signature {
 impl Signature {
     pub(crate) fn new(data: &[u8], is_binary: bool) -> Self {
         let mut counts = HashMap::<u32, usize>::new();
-        let mut add_span = |first: u32, second: u32, len| {
-            let hash = first.wrapping_add(second.wrapping_mul(0x61)) % 107_927;
+        Self::hash_spans(data, is_binary, |hash, len, _| {
             *counts.entry(hash).or_default() += len;
+            Ok(())
+        })
+        .expect("ordinary span counting is infallible");
+        let mut spans: Vec<_> = counts.into_iter().collect();
+        spans.sort_unstable_by_key(|&(hash, _)| hash);
+        Signature {
+            size: data.len(),
+            spans,
+        }
+    }
+
+    /// The bounded raw platform ignores display drivers and large-file thresholds.
+    /// A single admitted table serves the whole matrix. Entries refer to the current
+    /// signature only if the stored index still points to the same hash.
+    pub(crate) fn from_raw(data: &[u8], indices: &mut Vec<u32>, work: &mut Work<'_, '_>) -> Result<Self> {
+        let is_binary = data[..data.len().min(8000)].contains(&0);
+        let mut spans = Vec::<(u32, usize)>::new();
+        let mut checked = 0;
+        Self::hash_spans(data, is_binary, |hash, len, processed| {
+            // Small signatures avoid allocating the whole hash space. Once
+            // needed, the table is shared by every subsequent comparison.
+            if indices.is_empty() && spans.len() == 16 {
+                *indices = work.collect(std::iter::repeat_n(0, HASH_SPACE as usize))?;
+                for (idx, &(hash, _)) in spans.iter().enumerate() {
+                    indices[hash as usize] = idx as u32;
+                }
+            }
+            let index = if indices.is_empty() {
+                spans.iter().position(|&(existing, _)| existing == hash)
+            } else {
+                let idx = indices[hash as usize] as usize;
+                spans.get(idx).is_some_and(|&(existing, _)| existing == hash).then_some(idx)
+            };
+            if let Some(idx) = index {
+                spans[idx].1 += len;
+            } else {
+                if !indices.is_empty() {
+                    indices[hash as usize] = spans.len() as u32;
+                }
+                work.reserve(&mut spans, 1)?;
+                spans.push((hash, len));
+            }
+            if processed - checked >= BYTE_CHUNK {
+                work.poll(Stage::Hash, processed)?;
+                checked = processed;
+            }
+            Ok(())
+        })?;
+        work.poll(Stage::Hash, data.len())?;
+        work.sort_by(&mut spans, |a, b| a.0.cmp(&b.0))?;
+        Ok(Signature {
+            size: data.len(),
+            spans,
+        })
+    }
+
+    fn hash_spans(data: &[u8], is_binary: bool, mut add: impl FnMut(u32, usize, usize) -> Result) -> Result {
+        let mut add_span = |first: u32, second: u32, len, processed| {
+            let hash = first.wrapping_add(second.wrapping_mul(0x61)) % HASH_SPACE;
+            add(hash, len, processed)
         };
         let (mut first, mut second) = (0u32, 0u32);
         let mut len = 0;
@@ -52,21 +118,16 @@ impl Signature {
             second = (second << 7) ^ (previous >> 25);
             len += 1;
             if len == 64 || byte == b'\n' {
-                add_span(first, second, len);
+                add_span(first, second, len, idx + 1)?;
                 len = 0;
                 first = 0;
                 second = 0;
             }
         }
         if len != 0 {
-            add_span(first, second, len);
+            add_span(first, second, len, data.len())?;
         }
-        let mut spans: Vec<_> = counts.into_iter().collect();
-        spans.sort_unstable_by_key(|&(hash, _)| hash);
-        Signature {
-            size: data.len(),
-            spans,
-        }
+        Ok(())
     }
 
     /// Return the original input size, including any CR bytes skipped while building the signature.
@@ -83,20 +144,31 @@ impl Signature {
     /// The score is `floor(copied_bytes * 60_000 / max(source_size, destination_size))`, using original
     /// input sizes even when CRLF normalization reduced the counted bytes. If either input is empty,
     /// return zero; the rewrite tracker handles the policy for matching two empty files separately.
-    pub(crate) fn similarity(&self, other: &Self) -> u16 {
+    #[cfg(test)]
+    fn similarity(&self, other: &Self) -> u16 {
+        self.try_similarity(other, &mut Work::default()).expect("no cancellation")
+    }
+
+    pub(crate) fn try_similarity(&self, other: &Self, work: &mut Work<'_, '_>) -> Result<u16> {
         let max_size = self.size.max(other.size);
         if max_size == 0 {
-            return 0;
+            return Ok(0);
         }
         let mut destinations = other.spans.iter();
         let mut destination = destinations.next();
         let mut copied = 0;
-        for &(src_hash, src_count) in &self.spans {
+        for (index, &(src_hash, src_count)) in self.spans.iter().enumerate() {
+            if index.is_multiple_of(256) {
+                work.tick(index + 1)?;
+            }
             while let Some(&(dst_hash, _)) = destination {
                 if dst_hash >= src_hash {
                     break;
                 }
                 destination = destinations.next();
+                if destinations.len().is_multiple_of(256) {
+                    work.tick(other.spans.len() - destinations.len())?;
+                }
             }
             let Some(&(dst_hash, dst_count)) = destination else {
                 break;
@@ -106,10 +178,10 @@ impl Signature {
                 destination = destinations.next();
             }
         }
-        match (copied as u64).checked_mul(u64::from(MAX_SCORE)) {
+        Ok(match (copied as u64).checked_mul(u64::from(MAX_SCORE)) {
             Some(scaled) => (scaled / max_size as u64) as u16,
             None => ((copied as u128 * u128::from(MAX_SCORE)) / max_size as u128) as u16,
-        }
+        })
     }
 }
 
