@@ -1,10 +1,15 @@
-use std::io::{BufRead, Read, Write};
+use std::{
+    hash::{BuildHasher, RandomState},
+    io::{BufRead, Read, Write},
+};
 
 use gix_error::{Result, ResultExt, allocation_limit, bail, corruption};
 
 use super::{ControlledOptions, controlled};
 use crate::{
-    Bundle, data, index,
+    Bundle, data,
+    data::decode::entry::{BaseOutput, ResolvedBase},
+    index,
     memory::{Budget, Buffer, Reservation},
 };
 
@@ -21,18 +26,73 @@ pub struct Outcome<'a> {
     pub outcome: index::write::Outcome,
 }
 
+/// Resolve an external object by appending its bytes to the admitted workspace
+/// and returning its kind. Return `None` if the object is absent.
+pub type Resolve<'a> = dyn Fn(&gix_hash::oid, &mut BaseOutput<'_>) -> Result<Option<gix_object::Kind>> + 'a;
+
+// A lookup never needs to own an entry. Keep only the first physical index
+// for each OID, in a request-seeded table with no per-key allocations.
+struct Known<'a> {
+    slots: Buffer<'a, Option<(gix_hash::ObjectId, usize)>>,
+    hash: RandomState,
+}
+
+impl<'a> Known<'a> {
+    fn new(budget: &'a dyn Budget, count: usize, check: &dyn Fn() -> Result) -> Result<Self> {
+        // At most `count` inserts, no deletions: probes always reach an empty slot.
+        let capacity = count
+            .checked_mul(2)
+            .ok_or_else(|| gix_error::Error::from(allocation_limit("Pack lookup size overflows")))?;
+        let mut slots = Buffer::new(budget);
+        slots.reserve(capacity)?;
+        while slots.len() < capacity {
+            check()?;
+            slots.data.resize(capacity.min(slots.len() + 512), None);
+        }
+        Ok(Self {
+            slots,
+            hash: RandomState::new(),
+        })
+    }
+
+    fn slot(&self, id: &gix_hash::oid, check: &dyn Fn() -> Result) -> Result<usize> {
+        let mut pos = self.hash.hash_one(id) as usize % self.slots.len();
+        let mut probes = 0usize;
+        loop {
+            if probes.is_multiple_of(256) {
+                check()?;
+            }
+            if self.slots[pos].as_ref().is_none_or(|(known, _)| known.as_ref() == id) {
+                return Ok(pos);
+            }
+            pos = (pos + 1) % self.slots.len();
+            probes += 1;
+        }
+    }
+
+    fn insert(&mut self, id: gix_hash::ObjectId, index: usize, check: &dyn Fn() -> Result) -> Result {
+        let pos = self.slot(id.as_ref(), check)?;
+        self.slots[pos].get_or_insert((id, index));
+        Ok(())
+    }
+
+    fn get(&self, id: &gix_hash::oid, check: &dyn Fn() -> Result) -> Result<Option<usize>> {
+        Ok(self.slots[self.slot(id, check)?].as_ref().map(|(_, index)| *index))
+    }
+}
+
 impl Bundle {
     /// EOF-delimited controlled ingestion with pre-allocation aggregate admission.
     /// Rust data/metadata backing stores are exact-layout admitted buffers; codec
     /// backend state uses the explicit workspace profile described below.
     /// Decoder output reserves `max_decode_bytes` once; delta metadata reserves the
     /// configured maximum depth (clamped by the decoder's metadata byte limit).
-    /// No cache or opaque per-entry map nodes are used.
+    /// The fixed lookup table and entry metadata are admitted before allocation.
     /// Growth charges old and replacement capacities simultaneously, before allocation.
     ///
     /// `workspace` explicitly selects estimated codec workspace accounting, not an
-    /// arbitrary-allocator/RSS hard cap. The resolver writes a bounded slice and
-    /// returns `(kind, length)`; its other storage, source holds, reader buffering,
+    /// arbitrary-allocator/RSS hard cap. The resolver writes the actual external base
+    /// and returns its kind; its other storage, source holds, reader buffering,
     /// I/O deadlines, budget internals, diagnostic errors and stack remain caller-owned.
     /// Cancellation cannot interrupt a blocking read or a metadata move/sort.
     /// The budget must outlive returned buffers; the fork does not copy or own the
@@ -57,14 +117,13 @@ impl Bundle {
     /// # Ok(()) }
     /// ```
     #[allow(clippy::too_many_arguments)]
-    #[expect(clippy::type_complexity)]
     pub fn prepare_stream_admitted<'a>(
         input: &mut impl Read,
         object_hash: gix_hash::Kind,
         options: ControlledOptions,
         budget: &'a dyn Budget,
         workspace: gix_zlib::Workspace,
-        resolve: &dyn Fn(&gix_hash::oid, &mut [u8]) -> Result<Option<(gix_object::Kind, usize)>>,
+        resolve: &Resolve<'_>,
         check: &dyn Fn() -> Result,
     ) -> Result<Outcome<'a>> {
         check()?;
@@ -89,14 +148,13 @@ impl Bundle {
     /// identical admission and structural contracts. Does not probe EOF after the
     /// checksum; retain the same caller-owned buffered reader for following bytes.
     #[allow(clippy::too_many_arguments)]
-    #[expect(clippy::type_complexity)]
     pub fn prepare_single_pack_admitted<'a>(
         input: &mut impl BufRead,
         object_hash: gix_hash::Kind,
         options: ControlledOptions,
         budget: &'a dyn Budget,
         workspace: gix_zlib::Workspace,
-        resolve: &dyn Fn(&gix_hash::oid, &mut [u8]) -> Result<Option<(gix_object::Kind, usize)>>,
+        resolve: &Resolve<'_>,
         check: &dyn Fn() -> Result,
     ) -> Result<Outcome<'a>> {
         check()?;
@@ -114,14 +172,13 @@ impl Bundle {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[expect(clippy::type_complexity)]
 fn prepare<'a>(
     bytes: Buffer<'a, u8>,
     object_hash: gix_hash::Kind,
     options: ControlledOptions,
     budget: &'a dyn Budget,
     workspace: gix_zlib::Workspace,
-    resolve: &dyn Fn(&gix_hash::oid, &mut [u8]) -> Result<Option<(gix_object::Kind, usize)>>,
+    resolve: &Resolve<'_>,
     check: &dyn Fn() -> Result,
 ) -> Result<Outcome<'a>> {
     check()?;
@@ -155,8 +212,7 @@ fn prepare<'a>(
     }
     let mut entries = Buffer::<(data::Entry, bool)>::new(budget);
     entries.reserve(count)?;
-    let mut known = Buffer::<(gix_hash::ObjectId, data::Entry)>::new(budget);
-    known.reserve(count)?;
+    let mut known = Known::new(budget, count, check)?;
     let mut metadata = Buffer::<(gix_hash::ObjectId, u32, u64, usize)>::new(budget);
     metadata.reserve(count)?;
     let mut decoded = Buffer::new(budget);
@@ -201,7 +257,7 @@ fn prepare<'a>(
             .ok_or_else(|| gix_error::Error::from(corruption("Entry offset overflows")))?;
         if let Some(kind) = entry.header.as_kind() {
             let id = controlled::hash_object(object_hash, kind, &decoded, check)?;
-            known.push((id, entry.clone()))?;
+            known.insert(id, entries.len(), check)?;
         }
         entries.push((entry, false))?;
     }
@@ -233,25 +289,17 @@ fn prepare<'a>(
                 bail!(allocation_limit("Pack resolution attempt limit exceeded"));
             }
             attempts += 1;
-            let resolver = |id: &gix_hash::oid, out: &mut [u8]| {
-                for (known_id, entry) in known.iter() {
-                    check()?;
-                    if known_id.as_ref() == id {
-                        return Ok(Some((data::decode::entry::ResolvedBase::InPack(entry.clone()), 0)));
-                    }
+            let resolver = |id: &gix_hash::oid, out: &mut BaseOutput<'_>| {
+                if let Some(index) = known.get(id, check)? {
+                    return Ok(Some(ResolvedBase::InPack(entries[index].0.clone())));
                 }
-                let Some((kind, len)) = resolve(id, out)? else {
+                let Some(kind) = resolve(id, out)? else {
                     return Ok(None);
                 };
                 check()?;
-                if len > out.len() {
-                    bail!(allocation_limit("External base exceeds decoder limit"));
-                }
-                controlled::hash_object(object_hash, kind, &out[..len], check)?.verify(id)?;
-                Ok(Some((
-                    data::decode::entry::ResolvedBase::OutOfPack { kind, end: len },
-                    len,
-                )))
+                let bytes = out.as_slice();
+                controlled::hash_object(object_hash, kind, bytes, check)?.verify(id)?;
+                Ok(Some(ResolvedBase::OutOfPack { kind, end: bytes.len() }))
             };
             let outcome = match file.decode_entry_admitted(
                 entries[current].0.clone(),
@@ -289,7 +337,7 @@ fn prepare<'a>(
             metadata.push((id, crc.finalize(), offset, current))?;
             // At most one known entry per physical input entry, even for duplicates.
             if entries[current].0.header.as_kind().is_none() {
-                known.push((id, entries[current].0.clone()))?;
+                known.insert(id, current, check)?;
             }
             entries[current].1 = true;
             remaining -= 1;

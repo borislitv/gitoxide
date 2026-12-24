@@ -503,7 +503,7 @@ fn admitted_preparation_retains_only_output_owners_and_matches_maintained_bytes(
                 )?;
                 for single in [false, true] {
                     let budget = Admission::default();
-                    let resolver = |base: &gix_hash::oid, out: &mut [u8]| {
+                    let resolver = |base: &gix_hash::oid, out: &mut data::decode::entry::BaseOutput<'_>| {
                         if base != id(hash, b"abc").as_ref() {
                             return Ok(None);
                         }
@@ -511,8 +511,8 @@ fn admitted_preparation_retains_only_output_owners_and_matches_maintained_bytes(
                             budget.live.get() >= admitted_options().max_decode_bytes,
                             "external base is filled into already admitted workspace"
                         );
-                        out[..3].copy_from_slice(b"abc");
-                        Ok(Some((gix_object::Kind::Blob, 3)))
+                        out.extend_from_slice(b"abc")?;
+                        Ok(Some(gix_object::Kind::Blob))
                     };
                     let mut transport = input.clone();
                     if single {
@@ -563,6 +563,61 @@ fn admitted_preparation_retains_only_output_owners_and_matches_maintained_bytes(
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn many_small_thin_deltas_finish_with_a_linear_checkpoint_budget() -> Result {
+    let hash = gix_hash::Kind::Sha1;
+    let count = 1024u32;
+    let mut input = data::header::encode(data::Version::V2, 2 * count).to_vec();
+    for i in 0..count {
+        append(&mut input, Header::Blob, &i.to_le_bytes());
+    }
+    let base_id = id(hash, b"abc");
+    for _ in 0..count {
+        append(&mut input, Header::RefDelta { base_id }, b"\x03\x04\x90\x03\x01d");
+    }
+    let input = seal(input, hash);
+    let expected = Bundle::prepare_stream_controlled(
+        &mut input.as_slice(),
+        hash,
+        options(),
+        &|_, out| {
+            out.extend_from_slice(b"abc");
+            Ok(Some(gix_object::Kind::Blob))
+        },
+        &mut cache::Never,
+        &|| Ok(()),
+    )?;
+    let budget = Admission::default();
+    // Generous for actual object work; not enough to clear 16 MiB or scan
+    // all prior objects for every three-byte base. No wall-clock threshold.
+    let remaining = Cell::new(count * 256);
+    let actual = Bundle::prepare_stream_admitted(
+        &mut input.as_slice(),
+        hash,
+        options(),
+        &budget,
+        gix_zlib::Workspace::ZLIB_RS_0_6_8,
+        &|base, out| {
+            assert_eq!(base, base_id.as_ref());
+            out.extend_from_slice(b"a")?;
+            out.extend_from_slice(b"bc")?;
+            Ok(Some(gix_object::Kind::Blob))
+        },
+        &|| {
+            if remaining.get() == 0 {
+                return Err(gix_error::cancelled("receive work limit").into());
+            }
+            remaining.set(remaining.get() - 1);
+            Ok(())
+        },
+    )?;
+    assert_eq!(&*actual.pack, expected.pack);
+    assert_eq!(&*actual.index, expected.index);
+    drop(actual);
+    assert_eq!(budget.live.get(), 0);
     Ok(())
 }
 
@@ -808,19 +863,25 @@ fn admitted_errors_strict_bounds_and_resolver_unwind_never_leak_owners() -> Resu
             gix_zlib::Workspace::ZLIB_RS_0_6_8,
             &|_, out| match mode {
                 0 => Ok(None),
-                1 => Ok(Some((gix_object::Kind::Blob, out.len() + 1))),
+                1 => {
+                    out.extend_from_slice(&vec![0; admitted_options().max_decode_bytes])?;
+                    out.extend_from_slice(b"!")?;
+                    Ok(Some(gix_object::Kind::Blob))
+                }
                 2 => {
-                    out[..3].copy_from_slice(b"bad");
-                    Ok(Some((gix_object::Kind::Blob, 3)))
+                    out.extend_from_slice(b"bad")?;
+                    Ok(Some(gix_object::Kind::Blob))
                 }
                 _ => Err(gix_error::cancelled("external source stopped").into()),
             },
             &|| Ok(()),
         );
-        assert!(
-            result.is_err(),
-            "absent, oversized, mismatched and failed external bases fail"
-        );
+        let error = result
+            .err()
+            .expect("absent, oversized, mismatched and failed external bases fail");
+        if mode == 1 {
+            assert!(format!("{error:?}").contains("External base exceeds decoder limit"));
+        }
         assert_eq!(budget.live.get(), 0);
     }
     let budget = Admission::default();

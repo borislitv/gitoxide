@@ -30,7 +30,7 @@ pub use controlled::{Options as ControlledOptions, Outcome as ControlledOutcome}
 #[cfg(feature = "generate")]
 mod admitted;
 #[cfg(feature = "generate")]
-pub use admitted::Outcome as AdmittedOutcome;
+pub use admitted::{Outcome as AdmittedOutcome, Resolve as AdmittedResolve};
 
 /// The progress ids used in [`write_to_directory()`][crate::Bundle::write_to_directory()].
 ///

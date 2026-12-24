@@ -25,6 +25,34 @@ pub enum ResolvedBase {
     OutOfPack { kind: gix_object::Kind, end: usize },
 }
 
+/// A thin-pack resolver's write-only view of the admitted decoder workspace.
+/// Only bytes actually supplied by the resolver are initialized. The workspace
+/// cannot grow, and no bytes from a previous decode are exposed.
+pub struct BaseOutput<'a> {
+    bytes: &'a mut Vec<u8>,
+    limit: usize,
+    check: &'a dyn Fn() -> Result,
+}
+
+impl BaseOutput<'_> {
+    /// Append base bytes, observing the decoder's workspace limit and request control.
+    pub fn extend_from_slice(&mut self, data: &[u8]) -> Result {
+        if data.len() > self.limit - self.bytes.len() {
+            bail!(gix_error::allocation_limit("External base exceeds decoder limit"));
+        }
+        for chunk in data.chunks(32 * 1024) {
+            (self.check)()?;
+            self.bytes.extend_from_slice(chunk);
+        }
+        Ok(())
+    }
+
+    /// Bytes written during this resolution only.
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes
+    }
+}
+
 #[derive(Debug)]
 struct Delta {
     decompressed_size: usize,
@@ -316,8 +344,8 @@ where
     }
 
     /// Decode into admitted fixed-capacity workspace with no cache. The resolver
-    /// receives a bounded slice, never a growable Vec; return base and written length
-    /// (zero for an in-pack base). Output and delta-chain metadata use the same budget.
+    /// appends external bytes to a bounded [`BaseOutput`], or returns an in-pack entry
+    /// without writing. Output and delta-chain metadata use the same budget.
     /// Its own storage and I/O remain caller-owned. Native inflate workspace must
     /// already be admitted by the owner of `inflate` (see admitted ingestion).
     #[allow(clippy::too_many_arguments)]
@@ -327,7 +355,7 @@ where
         entry: data::Entry,
         out: &mut crate::memory::Buffer<'_, u8>,
         inflate: &mut gix_zlib::Decompress,
-        resolve: &dyn Fn(&gix_hash::oid, &mut [u8]) -> Result<Option<(ResolvedBase, usize)>>,
+        resolve: &dyn Fn(&gix_hash::oid, &mut BaseOutput<'_>) -> Result<Option<ResolvedBase>>,
         limits: super::Limits,
         check: &dyn Fn() -> Result,
     ) -> Result<Outcome> {
@@ -343,23 +371,16 @@ where
             budget: Some(out.budget()),
         };
         let resolver = |id: &gix_hash::oid, bytes: &mut Vec<u8>| {
-            // Capacity was admitted before entry decoding. Never grow it here.
-            bytes.truncate(limit);
-            while bytes.len() < limit {
-                check()?;
-                bytes.resize(limit.min(bytes.len() + 32 * 1024), 0);
-            }
-            match resolve(id, bytes.as_mut_slice())? {
-                Some((base, len)) if len <= limit => {
-                    bytes.truncate(len);
-                    Ok(Some(base))
+            bytes.clear();
+            let base = resolve(id, &mut BaseOutput { bytes, limit, check })?;
+            match &base {
+                Some(ResolvedBase::OutOfPack { end, .. }) if *end != bytes.len() => {
+                    bail!(validation("Resolved base length disagrees with supplied bytes"));
                 }
-                Some(_) => Err(validation("Resolved base exceeds admitted workspace").into()),
-                None => {
-                    bytes.clear();
-                    Ok(None)
-                }
+                Some(ResolvedBase::InPack(_)) | None => bytes.clear(),
+                _ => {}
             }
+            Ok(base)
         };
         let result = self
             .decode_entry_impl(entry, &mut out.data, &mut decoder, &resolver, &mut cache::Never)
