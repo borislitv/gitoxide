@@ -489,7 +489,6 @@ fn admitted_preparation_retains_only_output_owners_and_matches_maintained_bytes(
                     if base != id(hash, b"abc").as_ref() {
                         return Ok(None);
                     }
-                    out.clear();
                     out.extend_from_slice(b"abc");
                     Ok(Some(gix_object::Kind::Blob))
                 };
@@ -1177,7 +1176,6 @@ fn thin_ref_delta_checks_external_base_identity_and_propagates_provider_failure(
     let provider = |requested: &gix_hash::oid, out: &mut Vec<u8>| {
         assert_eq!(requested, base.as_ref());
         calls.set(calls.get() + 1);
-        out.clear();
         out.extend_from_slice(b"abc");
         Ok(Some(gix_object::Kind::Blob))
     };
@@ -1206,7 +1204,6 @@ fn thin_ref_delta_checks_external_base_identity_and_propagates_provider_failure(
     assert_eq!(framed.index, outcome.index);
     assert_eq!(calls.get(), 2);
     let wrong = |_: &gix_hash::oid, out: &mut Vec<u8>| {
-        out.clear();
         out.extend_from_slice(b"zzz");
         Ok(Some(gix_object::Kind::Blob))
     };

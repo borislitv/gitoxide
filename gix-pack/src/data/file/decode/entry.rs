@@ -348,8 +348,6 @@ where
     /// without writing. Output and delta-chain metadata use the same budget.
     /// Its own storage and I/O remain caller-owned. Native inflate workspace must
     /// already be admitted by the owner of `inflate` (see admitted ingestion).
-    #[allow(clippy::too_many_arguments)]
-    #[expect(clippy::type_complexity)]
     pub fn decode_entry_admitted(
         &self,
         entry: data::Entry,

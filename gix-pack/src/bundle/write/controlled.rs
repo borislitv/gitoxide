@@ -52,7 +52,7 @@ impl Bundle {
     /// static interrupt flags or nested workers are used. A source must impose
     /// its own I/O deadline; cancellation cannot preempt a blocking `Read` call.
     ///
-    /// `resolve` writes a verified external base into its output and returns its
+    /// `resolve` writes a verified external base into an empty buffer and returns its
     /// kind, or `None` when absent. It must enforce the same request's admission,
     /// checks and source holds. Returned base bytes are additionally hash-checked.
     /// The caller owns aggregate admission: input, normalized output, one bounded
@@ -433,6 +433,8 @@ impl<T: crate::FileData> Resolve<'_, T> {
                 if let Some(entry) = self.known.get(id) {
                     return Ok(Some(data::decode::entry::ResolvedBase::InPack(entry.clone())));
                 }
+                // The decoder reuses the previous object's allocation, not its contents.
+                out.clear();
                 let kind = (self.resolve)(id, out)?;
                 (self.check)()?;
                 let Some(kind) = kind else {
