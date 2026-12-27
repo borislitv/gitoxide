@@ -720,6 +720,89 @@ fn raw_pair_later_provider_and_admission_failures_release_storage_and_charges() 
 }
 
 #[test]
+fn fragmented_frontier_crosses_unchanged_commits_and_finishes_at_the_work_limit() -> gix_testtools::TestResult {
+    use gix_diff::blob::control::Stage;
+
+    let mut history = History(HashMap::new());
+    let root = completion_commit(&mut history, b"f", b"unrelated\n", &[], 1)[0];
+    let mut stable = String::new();
+    let mut edited = String::new();
+    for i in 0..256 {
+        use std::fmt::Write;
+        writeln!(stable, "line {i}")?;
+        writeln!(edited, "{} {i}", if i % 2 == 0 { "line" } else { "edit" })?;
+    }
+    let origin = completion_commit(&mut history, b"f", stable.as_bytes(), &[root], 2)[0];
+    let mut parent = origin;
+    for time in 3..67 {
+        parent = completion_commit(&mut history, b"f", stable.as_bytes(), &[parent], time)[0];
+    }
+    let tip = completion_commit(&mut history, b"f", edited.as_bytes(), &[parent], 67)[0];
+
+    for limit in [32, 66] {
+        let state = Arc::new(Mutex::new((0, 0)));
+        let mut commits = 0;
+        let mut repeated_work = 0;
+        let result = gix_blame::file_with_allocations_and_completed_attribution(
+            &history,
+            gix_blame::Start::Commit(tip),
+            None,
+            &mut preparation_platform(),
+            "f".into(),
+            gix_blame::Options {
+                diff_algorithm: gix_diff::blob::Algorithm::Myers,
+                rewrites: Some(gix_diff::Rewrites::default()),
+                ..Default::default()
+            },
+            gix_blame::Tuning {
+                reuse_line_tokens: true,
+                retain_current_input_tokens: true,
+                reuse_unchanged_runs: true,
+                bounded_resource_cache: true,
+                index_changes: true,
+            },
+            Arc::new(Budget(state.clone(), 8 << 20)),
+            &mut |event| {
+                if event.stage == Stage::Commit {
+                    if event.processed >= limit {
+                        return Err(Cancelled);
+                    }
+                    commits += 1;
+                }
+                if (3..=64).contains(&commits) && matches!(event.stage, Stage::Attribution | Stage::OriginTrace) {
+                    repeated_work += 1;
+                }
+                Ok(())
+            },
+            [7; 32],
+            None,
+            None,
+            None,
+        );
+        assert_eq!(commits, limit);
+        assert!(repeated_work < 3 * commits, "unchanged edges revisited all fragments");
+        if limit == 32 {
+            assert!(result.is_err(), "cannot serve partial attribution on a stop");
+        } else {
+            let result = result?;
+            let rows = result.native_trace().unwrap();
+            assert_eq!(rows.len(), 256);
+            for (i, row) in rows.iter().enumerate() {
+                let (owner, previous) = if i % 2 == 0 { (origin, root) } else { (tip, parent) };
+                assert_eq!(row.commit_id, owner);
+                assert_eq!(row.final_range, i as u32..i as u32 + 1);
+                assert_eq!(row.source_range, row.final_range);
+                let link = row.previous.as_ref().unwrap();
+                assert_eq!(link.commit_id, previous);
+                assert_eq!(link.source_file_name.as_slice(), b"f");
+            }
+        }
+        assert_eq!(state.lock().unwrap().0, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn complete_160000_commit_history_has_a_small_live_capacity_budget() -> gix_testtools::TestResult {
     let mut history = History(HashMap::new());
     let blob = history.insert(Kind::Blob, b"one\n".to_vec());

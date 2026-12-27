@@ -24,23 +24,48 @@ fn poll(check: &mut Check<'_>, stage: Stage, processed: usize) -> Result {
     check(Checkpoint { stage, processed }).map_err(|err| err.raise())
 }
 
-fn retain_entries(entries: &Vec<BlameEntry>, check: &mut Check<'_>) -> Result {
-    gix_diff::blob::control::retain_vec(entries, check).map_err(|e| e.raise())?;
-    for chunk in entries.chunks(32) {
-        for entry in chunk {
-            if let Some(path) = &entry.source_file_name {
-                poll(
-                    check,
-                    Stage::Retain {
-                        address: path.as_ptr() as usize,
-                    },
-                    0,
-                )?;
+// Only the nested paths of completed rows are immutable. Always mark the
+// current outer allocation, including after relocation. The final census
+// after sorting/coalescing enumerates every surviving owner again.
+fn retain_rows<T>(
+    rows: &Vec<T>,
+    pinned: Option<&mut usize>,
+    path: impl Fn(&T) -> Option<&BString>,
+    stage: Stage,
+    check: &mut Check<'_>,
+) -> Result {
+    gix_diff::blob::control::retain_vec(rows, check).map_err(|e| e.raise())?;
+    let start = pinned.as_deref().copied().unwrap_or(0);
+    for chunk in rows[start..].chunks(32) {
+        for row in chunk {
+            if let Some(path) = path(row)
+                && path.capacity() != 0
+            {
+                let address = path.as_ptr() as usize;
+                let mark = if pinned.is_some() {
+                    Stage::RetainPinned { address }
+                } else {
+                    Stage::Retain { address }
+                };
+                poll(check, mark, 0)?;
             }
         }
-        poll(check, Stage::Attribution, chunk.len())?;
+        poll(check, stage, chunk.len())?;
+    }
+    if let Some(count) = pinned {
+        *count = rows.len();
     }
     Ok(())
+}
+
+fn retain_entries(entries: &Vec<BlameEntry>, pinned: Option<&mut usize>, check: &mut Check<'_>) -> Result {
+    retain_rows(
+        entries,
+        pinned,
+        |e| e.source_file_name.as_ref(),
+        Stage::Attribution,
+        check,
+    )
 }
 
 /// A controlled result pinned to all its conservative per-job capacity charges.
@@ -350,10 +375,16 @@ fn file_admitted(
     trace: bool,
     memo: Option<crate::memo::MappingRequest<'_>>,
     mut raw_blobs: Option<&mut gix_diff::blob::raw::Lookup<'_>>,
-    mut completion: Option<Completion<'_>>,
+    completion: Option<Completion<'_>>,
 ) -> Result<AdmittedOutcome> {
     let mut allocations = gix_diff::blob::control::Allocations::new(allocator).map_err(|e| e.raise())?;
+    // The walk can hand off owned trace links. Drop them before their arena
+    // even if the subsequent segment check or a callback unwinds.
+    let mut completion = completion;
     let trace_rewrites = options.rewrites;
+    // Only the completed-attribution walk emits path pins during traversal.
+    // The ordinary trace phase has its own, non-overlapping pinned scope.
+    let appending = std::cell::Cell::new(completion.is_some());
     let mut controlled = |event: Checkpoint| {
         match event.stage {
             Stage::Backing { old, new } => return allocations.allocated(old, new, event.processed),
@@ -362,8 +393,9 @@ fn file_admitted(
                 allocations.retain(address);
                 return Ok(());
             }
+            Stage::RetainEnd if appending.get() => return allocations.end_append_only_retention(check),
             Stage::RetainEnd => return allocations.end_retention(check),
-            Stage::RetainPinned { address } => return allocations.pin(address),
+            Stage::RetainPinned { address } => return allocations.pin(address, check),
             Stage::BackingOwned { address } => return allocations.own(address, check),
             Stage::BackingFreed { address } => {
                 allocations.freed(address);
@@ -395,17 +427,17 @@ fn file_admitted(
         &mut raw_blobs,
         completion.as_mut(),
     );
+    appending.set(false);
     let mapping_statistics = result.as_ref().map(|(_, stats)| *stats).unwrap_or_default();
     let result = result.map(|(outcome, _)| outcome);
     let result = result.and_then(|mut outcome| {
-        if completion
+        let trace_result = if completion
             .as_ref()
             .and_then(|c| c.segment.as_ref())
             .is_some_and(|stop| !stop.reached)
         {
-            return Err(segments::declined());
-        }
-        let trace_result = if trace {
+            Err(segments::declined())
+        } else if trace {
             build_native_trace(
                 &odb,
                 &outcome,
@@ -472,6 +504,9 @@ fn file_admitted(
             _allocations: allocations,
         }),
         Err(error) => {
+            if let Some(mut pending) = completion {
+                gix_diff::blob::control::clear_with(&mut pending.links, check);
+            }
             allocations.clear_with_control(check);
             Err(error)
         }
@@ -479,7 +514,7 @@ fn file_admitted(
 }
 
 fn retain_outcome(outcome: &Outcome, check: &mut Check<'_>) -> Result {
-    retain_entries(&outcome.entries, check)?;
+    retain_entries(&outcome.entries, None, check)?;
     gix_diff::blob::control::retain_vec(&outcome.blob, check).map_err(|e| e.raise())?;
     if let Some(paths) = &outcome.blame_path {
         gix_diff::blob::control::retain_vec(paths, check).map_err(|e| e.raise())?;
@@ -691,23 +726,17 @@ fn copy_previous(previous: &PreviousOrigin, check: &mut Check<'_>) -> Result<Pre
     })
 }
 
-fn retain_trace_links(links: &Vec<TraceLink<'_>>, check: &mut Check<'_>) -> Result {
-    gix_diff::blob::control::retain_vec(links, check).map_err(|e| e.raise())?;
-    for chunk in links.chunks(32) {
-        for link in chunk {
-            if let TracePrevious::Local(previous) = &link.previous {
-                poll(
-                    check,
-                    Stage::Retain {
-                        address: previous.source_file_name.as_ptr() as usize,
-                    },
-                    0,
-                )?;
-            }
-        }
-        poll(check, Stage::OriginTrace, chunk.len())?;
-    }
-    Ok(())
+fn retain_trace_links(links: &Vec<TraceLink<'_>>, pinned: Option<&mut usize>, check: &mut Check<'_>) -> Result {
+    retain_rows(
+        links,
+        pinned,
+        |link| match &link.previous {
+            TracePrevious::Local(previous) => Some(&previous.source_file_name),
+            TracePrevious::Seed(_) => None,
+        },
+        Stage::OriginTrace,
+        check,
+    )
 }
 
 // Use the same parent-order selection as native_previous, but consume the
@@ -749,7 +778,7 @@ fn build_completed_trace(
     // and its sidecar; the borrowed seed stays charged to its original owner.
     poll(check, Stage::RetainBegin, 0)?;
     retain_outcome(outcome, check)?;
-    retain_trace_links(&links, check)?;
+    retain_trace_links(&links, None, check)?;
     poll(check, Stage::RetainEnd, 0)?;
     gix_diff::blob::control::try_sort_by(&mut links, |a, b, _| Ok(a.final_start.cmp(&b.final_start)), check)
         .map_err(|e| e.raise())?;
@@ -1288,7 +1317,18 @@ fn file_impl<'seed>(
     };
     let bounded_resource_cache = prepared.is_some() || tuning.bounded_resource_cache;
     let index_changes = tuning.index_changes;
+    let mut pinned_entries = completion.as_ref().map(|_| 0);
+    let mut pinned_links = completion.as_ref().map(|_| 0);
+    // Seeds, segment boundaries and cutoffs can consume a frontier before we
+    // examine its parents. Keep their owner IDs materialized throughout.
+    let can_forward = raw
+        && options.since.is_none()
+        && completion
+            .as_ref()
+            .is_none_or(|c| c.seed.is_none() && c.segment.is_none());
+    let mut forwarded = None;
     'outer: while let Some((queued_time, suspect)) = queue.pop() {
+        let mut inline = can_forward;
         if raw {
             // No prior iteration's temporary owner is alive here. Enumerate the
             // complete persistent root set; never infer ownership from progress.
@@ -1322,28 +1362,35 @@ fn file_impl<'seed>(
                 input.retain_backings(check).map_err(|e| e.raise())?;
             }
             gix_diff::blob::control::retain_vec(&hunks_to_blame, check).map_err(|e| e.raise())?;
-            for hunk in hunks_to_blame.iter() {
-                if hunk.suspects.spilled() {
-                    poll(
-                        check,
-                        Stage::Retain {
-                            address: hunk.suspects.as_ptr() as usize,
-                        },
-                        0,
-                    )?;
-                }
-                if let Some(path) = &hunk.source_file_name {
-                    poll(
-                        check,
-                        Stage::Retain {
-                            address: path.as_ptr() as usize,
-                        },
-                        0,
-                    )?;
+            if forwarded.is_none() {
+                for chunk in hunks_to_blame.chunks(32) {
+                    for hunk in chunk {
+                        if hunk.suspects.spilled() {
+                            inline = false;
+                            poll(
+                                check,
+                                Stage::Retain {
+                                    address: hunk.suspects.as_ptr() as usize,
+                                },
+                                0,
+                            )?;
+                        }
+                        if let Some(path) = &hunk.source_file_name {
+                            inline = false;
+                            poll(
+                                check,
+                                Stage::Retain {
+                                    address: path.as_ptr() as usize,
+                                },
+                                0,
+                            )?;
+                        }
+                    }
+                    poll(check, Stage::Attribution, chunk.len())?;
                 }
             }
-            retain_entries(&out, check)?;
-            retain_trace_links(&links, check)?;
+            retain_entries(&out, pinned_entries.as_mut(), check)?;
+            retain_trace_links(&links, pinned_links.as_mut(), check)?;
             gix_diff::blob::control::retain_vec(&blame_path, check).map_err(|e| e.raise())?;
             for path in blame_path.iter() {
                 poll(
@@ -1364,47 +1411,51 @@ fn file_impl<'seed>(
                 }
             }
             poll(check, Stage::RetainEnd, 0)?;
-            poll(check, Stage::Commit, stats.commits_traversed)?;
-        }
-        poll(check, Stage::Graph, stats.commits_traversed)?;
-        // Each revision sets both resources again. The NxM diff cache must not
-        // retain every historical fulltext for the entire blame traversal.
-        if raw {
-            // The raw platform itself retains at most two resources.
         } else if prepared.is_some() {
+            // A final merge may leave the caller's platform holding many parent
+            // blobs. Even on the last iteration keep only the current resources.
             resource_cache.retain_current_resources();
         } else if bounded_resource_cache {
             resource_cache.clear_resource_cache_keep_allocation();
         }
-        stats.commits_traversed += 1;
+        // A final modification may already have queued its parent. There is
+        // no further commit work to charge once all ranges are attributed.
         if hunks_to_blame.is_empty() {
             break;
         }
-
-        let mut first_hunk_for_suspect = None;
-        for hunk in hunks_to_blame.iter() {
-            poll(check, Stage::Attribution, 1)?;
-            if hunk.has_suspect(&suspect) {
-                first_hunk_for_suspect = Some(hunk);
-                break;
-            }
+        if raw {
+            poll(check, Stage::Commit, stats.commits_traversed)?;
         }
-        let Some(first_hunk_for_suspect) = first_hunk_for_suspect else {
-            // There are no `UnblamedHunk`s associated with this `suspect`, so we can continue with
-            // the next one.
-            continue 'outer;
+        poll(check, Stage::Graph, stats.commits_traversed)?;
+        stats.commits_traversed += 1;
+        let (first_hunk_for_suspect, all_current) = if let Some(owner) = forwarded {
+            // Exact same-path transfers preserve the whole proven inline
+            // frontier. Stale queue entries cannot own any of these ranges.
+            if owner != suspect {
+                continue 'outer;
+            }
+            (&hunks_to_blame[0], true)
+        } else {
+            let mut first = None;
+            for hunk in hunks_to_blame.iter() {
+                poll(check, Stage::Attribution, 1)?;
+                if hunk.has_suspect(&suspect) {
+                    first = Some(hunk);
+                    break;
+                }
+            }
+            let Some(first) = first else {
+                continue 'outer;
+            };
+            let all = all_hunks_for_origin(
+                &hunks_to_blame,
+                suspect,
+                file_path.as_ref(),
+                first.source_file_name.as_ref().map(|path| path.as_slice()),
+                check,
+            )?;
+            (first, all)
         };
-
-        let all_current = all_hunks_for_origin(
-            &hunks_to_blame,
-            suspect,
-            file_path.as_ref(),
-            first_hunk_for_suspect
-                .source_file_name
-                .as_ref()
-                .map(|path| path.as_slice()),
-            check,
-        )?;
         let current_file_path: BString = try_copy_bytes(
             first_hunk_for_suspect
                 .source_file_name
@@ -1547,6 +1598,7 @@ fn file_impl<'seed>(
             linear_suffix &= parent_ids.len() <= 1;
 
             if parent_ids.is_empty() {
+                materialize_transfer(&mut forwarded, &mut hunks_to_blame, check)?;
                 if try_unblamed_to_out_is_done(&mut hunks_to_blame, &mut out, suspect, check)?
                     && deferred.is_empty()
                     && options.debug_track_path
@@ -1594,8 +1646,9 @@ fn file_impl<'seed>(
                 };
                 let input = owned.data.as_input();
 
+                let stored = forwarded.map_or(suspect, |_| hunks_to_blame[0].suspects[0].0);
                 for hunk in hunks_to_blame.iter() {
-                    if let Some(range_in_suspect) = hunk.get_range(&suspect) {
+                    if let Some(range_in_suspect) = hunk.get_range(&stored) {
                         let range_in_blamed_file = hunk.range_in_blamed_file.clone();
 
                         let source = &input.before[range_in_suspect.start as usize..range_in_suspect.end as usize];
@@ -1631,7 +1684,11 @@ fn file_impl<'seed>(
                 if let Some((parent_entry_id, parent_mode)) = parent_entry {
                     if entry_id == parent_entry_id && same_file_type(parent_mode, current_mode) {
                         previous_entry = Some((*parent_id, (parent_entry_id, parent_mode), current_file_path));
-                        try_pass_blame_from_to(suspect, *parent_id, &mut hunks_to_blame, check)?;
+                        if inline && all_current {
+                            forwarded = Some(*parent_id);
+                        } else {
+                            try_pass_blame_from_to(suspect, *parent_id, &mut hunks_to_blame, check)?;
+                        }
                         queue.insert(*parent_commit_time, *parent_id, check)?;
                         break 'origin;
                     }
@@ -1645,6 +1702,7 @@ fn file_impl<'seed>(
                 }
             }
 
+            materialize_transfer(&mut forwarded, &mut hunks_to_blame, check)?;
             let more_than_one_parent = parent_ids.len() > 1;
             let mut modifications = VecOwner::new(Vec::new(), &shared);
             for (index, (parent_id, parent_commit_time)) in parent_ids.iter().enumerate() {
@@ -1983,6 +2041,13 @@ fn all_hunks_for_origin(
         poll(check, Stage::Attribution, processed)?;
     }
     Ok(true)
+}
+
+fn materialize_transfer(owner: &mut Option<ObjectId>, hunks: &mut [UnblamedHunk], check: &mut Check<'_>) -> Result {
+    if let Some(to) = owner.take() {
+        try_pass_blame_from_to(hunks[0].suspects[0].0, to, hunks, check)?;
+    }
+    Ok(())
 }
 
 /// Pass ownership of each unblamed hunk of `from` to `to`.

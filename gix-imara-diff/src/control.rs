@@ -61,7 +61,8 @@ pub enum Stage {
     /// Complete the census; only absent, already-freed backings may be released.
     RetainEnd,
     /// Move an immutable, still-owned backing out of repeated scratch censuses.
-    /// Its owner must stay alive until `RetainScopeEnd`, including error exits.
+    /// Its owner must stay alive through the protected censuses, until
+    /// `RetainScopeEnd` for a trace scope or the end of an append-only walk.
     RetainPinned {
         /// Opaque backing identity, never dereferenced.
         address: usize,
@@ -130,15 +131,44 @@ pub trait Allocator: Send + Sync {
     fn reserve(&self, bytes: usize) -> Result<Box<dyn Allocation>, Cancelled>;
 }
 
+type Registry = std::collections::HashMap<usize, (Box<dyn Allocation>, u64)>;
+
+// Reserve empty storage, then move leases explicitly. Neither a stop nor
+// callback unwind may release charges while their owners are still alive.
+fn relocate(map: &mut Registry, capacity: usize, stage: Stage, check: &mut Check<'_>) -> Result<(), Cancelled> {
+    poll(check, stage, 0)?;
+    let mut replacement = Registry::new();
+    replacement.try_reserve(capacity).map_err(|_| Cancelled)?;
+    let mut stopped = false;
+    let mut panic = None;
+    for (index, (address, lease)) in map.drain().enumerate() {
+        replacement.insert(address, lease);
+        if (index + 1) % 32 == 0 && panic.is_none() {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| poll(check, stage, index + 1))) {
+                Ok(result) => stopped |= result.is_err(),
+                Err(payload) => panic = Some(payload),
+            }
+        }
+    }
+    *map = replacement;
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
+    }
+    if stopped {
+        return Err(Cancelled);
+    }
+    poll(check, stage, 0)
+}
+
 /// Conservative backing registry. Completed relocations replace their old charge;
 /// quiescent, complete live-root censuses refund destroyed temporary owners.
 /// Never run a census while an unenumerated owner can still retain backing.
 /// This accounts backing capacity, not allocator metadata, RSS or scheduler time.
 pub struct Allocations {
     pending: Vec<Box<dyn Allocation>>,
-    backings: std::collections::HashMap<usize, (Box<dyn Allocation>, u64)>,
-    pinned: std::collections::HashMap<usize, (Box<dyn Allocation>, u64)>,
-    owned: std::collections::HashMap<usize, (Box<dyn Allocation>, u64)>,
+    backings: Registry,
+    pinned: Registry,
+    owned: Registry,
     pinned_scope: bool,
     epoch: u64,
     metadata: Box<dyn Allocation>,
@@ -196,17 +226,21 @@ impl Allocations {
             .and_then(usize::checked_next_power_of_two)
             .ok_or(Cancelled)?
             .max(32);
-        // Admit both old and replacement metadata while either can be live.
-        self.metadata.resize(
-            (target * 4 + self.backings.capacity() * 2 + self.pinned.capacity() * 2 + self.owned.capacity() * 2)
-                * std::mem::size_of::<(usize, (Box<dyn Allocation>, u64))>()
-                + (target + self.pending.capacity()) * std::mem::size_of::<Box<dyn Allocation>>()
-                + 128,
-        )?;
+        self.reserve_metadata(target, target)?;
         self.pending.try_reserve_exact(1).map_err(|_| Cancelled)?;
         self.backings.try_reserve(1).map_err(|_| Cancelled)?;
         self.pending.push(self.allocator.reserve(bytes)?);
         Ok(())
+    }
+
+    // Include both old and replacement metadata while either can be live.
+    fn reserve_metadata(&mut self, target: usize, pending: usize) -> Result<(), Cancelled> {
+        self.metadata.resize(
+            (target * 4 + self.backings.capacity() * 2 + self.pinned.capacity() * 2 + self.owned.capacity() * 2)
+                * std::mem::size_of::<(usize, (Box<dyn Allocation>, u64))>()
+                + (pending + self.pending.capacity()) * std::mem::size_of::<Box<dyn Allocation>>()
+                + 128,
+        )
     }
 
     /// Associate a completed allocation with its backing, after relocation freed
@@ -251,7 +285,7 @@ impl Allocations {
 
     /// Protect a charged immutable backing. Merely seeing a progress checkpoint
     /// cannot establish this lifetime: the owner explicitly supplies its address.
-    pub fn pin(&mut self, address: usize) -> Result<(), Cancelled> {
+    pub fn pin(&mut self, address: usize, check: &mut Check<'_>) -> Result<(), Cancelled> {
         if self.pinned.contains_key(&address) {
             return Ok(());
         }
@@ -260,13 +294,8 @@ impl Allocations {
         }
         if self.pinned.len() == self.pinned.capacity() {
             let target = (self.pinned.len() + 1).next_power_of_two().max(32);
-            self.metadata.resize(
-                (target * 4 + self.backings.capacity() * 2 + self.pinned.capacity() * 2 + self.owned.capacity() * 2)
-                    * std::mem::size_of::<(usize, (Box<dyn Allocation>, u64))>()
-                    + self.pending.capacity() * std::mem::size_of::<Box<dyn Allocation>>()
-                    + 128,
-            )?;
-            self.pinned.try_reserve(1).map_err(|_| Cancelled)?;
+            self.reserve_metadata(target, 0)?;
+            relocate(&mut self.pinned, target, Stage::Index, check)?;
         }
         let entry = self.backings.remove(&address).ok_or(Cancelled)?;
         self.pinned.insert(address, entry);
@@ -281,43 +310,9 @@ impl Allocations {
             return Err(Cancelled);
         }
         if self.owned.len() == self.owned.capacity() {
-            poll(check, Stage::Index, 0)?;
             let target = (self.owned.len() + 1).next_power_of_two().max(32);
-            self.metadata.resize(
-                (target * 4 + self.backings.capacity() * 2 + self.pinned.capacity() * 2 + self.owned.capacity() * 2)
-                    * std::mem::size_of::<(usize, (Box<dyn Allocation>, u64))>()
-                    + self.pending.capacity() * std::mem::size_of::<Box<dyn Allocation>>()
-                    + 128,
-            )?;
-            // Reserve empty replacement storage, then move leases explicitly.
-            // Do not let HashMap growth perform an unchecked full rehash of all
-            // immutable owners. A stop must finish relocation before returning.
-            let mut replacement = std::collections::HashMap::new();
-            replacement.try_reserve(target).map_err(|_| Cancelled)?;
-            let mut stopped = false;
-            let mut panic = None;
-            for (index, entry) in self.owned.drain().enumerate() {
-                replacement.insert(entry.0, entry.1);
-                if (index + 1) % 32 == 0 && panic.is_none() {
-                    // Dropping a partially drained map on callback unwind would
-                    // refund leases before their token owners unwind. Finish
-                    // moving first, without calling a panicking callback again.
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        poll(check, Stage::Index, index + 1)
-                    })) {
-                        Ok(result) => stopped |= result.is_err(),
-                        Err(payload) => panic = Some(payload),
-                    }
-                }
-            }
-            self.owned = replacement;
-            if let Some(payload) = panic {
-                std::panic::resume_unwind(payload);
-            }
-            if stopped {
-                return Err(Cancelled);
-            }
-            poll(check, Stage::Index, 0)?;
+            self.reserve_metadata(target, 0)?;
+            relocate(&mut self.owned, target, Stage::Index, check)?;
         }
         let entry = self.backings.remove(&address).ok_or(Cancelled)?;
         self.owned.insert(address, entry);
@@ -340,30 +335,15 @@ impl Allocations {
         if self.pinned_scope || !self.pending.is_empty() || !self.owned.is_empty() {
             return Err(Cancelled);
         }
-        let target = self.backings.len().next_power_of_two().max(32);
-        self.metadata.resize(
-            (target * 4 + self.backings.capacity() * 2 + self.pinned.capacity() * 2 + self.owned.capacity() * 2)
-                * std::mem::size_of::<(usize, (Box<dyn Allocation>, u64))>()
-                + self.pending.capacity() * std::mem::size_of::<Box<dyn Allocation>>()
-                + 128,
-        )?;
-        let mut compact = std::collections::HashMap::new();
-        compact.try_reserve(self.backings.len()).map_err(|_| Cancelled)?;
-        let mut stopped = false;
-        for (index, entry) in self.backings.drain().enumerate() {
-            compact.insert(entry.0, entry.1);
-            if index % 32 == 0 {
-                stopped |= poll(check, Stage::Cleanup, index).is_err();
-            }
-        }
-        self.backings = compact;
+        self.compact_backings(check)?;
         self.pinned_scope = true;
-        // Never stop a move halfway and drop charges for still-live owners.
-        if stopped {
-            Err(Cancelled)
-        } else {
-            poll(check, Stage::Cleanup, 0)
-        }
+        Ok(())
+    }
+
+    fn compact_backings(&mut self, check: &mut Check<'_>) -> Result<(), Cancelled> {
+        let target = self.backings.len();
+        self.reserve_metadata(target.next_power_of_two().max(32), 0)?;
+        relocate(&mut self.backings, target, Stage::Cleanup, check)
     }
 
     /// No owner is freed or refunded here. Normal final censuses (or ordered
@@ -375,6 +355,17 @@ impl Allocations {
     /// Release only allocations absent from that authoritative root set. A stop
     /// cannot interrupt release of dead charges or reset charges on live roots.
     pub fn end_retention(&mut self, check: &mut Check<'_>) -> Result<(), Cancelled> {
+        self.finish_retention(self.pinned_scope, check)
+    }
+
+    /// Complete a scratch census during an append-only walk. All pinned paths
+    /// must still be owned; unlike a trace scope, token preparation can continue.
+    /// After the walk the next full census must mark every surviving path.
+    pub fn end_append_only_retention(&mut self, check: &mut Check<'_>) -> Result<(), Cancelled> {
+        self.finish_retention(true, check)
+    }
+
+    fn finish_retention(&mut self, keep_pins: bool, check: &mut Check<'_>) -> Result<(), Cancelled> {
         let mut count = 0;
         let mut stopped = false;
         while !self.pending.is_empty() {
@@ -391,16 +382,14 @@ impl Allocations {
             *epoch == self.epoch
         };
         self.backings.retain(&mut retain);
-        if !self.pinned_scope {
+        if !keep_pins {
             self.pinned.retain(&mut retain);
+        } else if !stopped && self.backings.capacity() > self.backings.len().max(128) * 8 {
+            // HashMap::retain visits empty buckets too. A single fragmented
+            // revision can move most backings into the pinned registry.
+            self.compact_backings(check)?;
         }
-        self.metadata.resize(
-            (self.backings.capacity() + self.pinned.capacity() + self.owned.capacity())
-                * 2
-                * std::mem::size_of::<(usize, (Box<dyn Allocation>, u64))>()
-                + self.pending.capacity() * std::mem::size_of::<Box<dyn Allocation>>()
-                + 128,
-        )?;
+        self.reserve_metadata(0, 0)?;
         if stopped { Err(Cancelled) } else { Ok(()) }
     }
 }

@@ -157,17 +157,33 @@ impl Myers {
             }
 
             let split = self.split(&file1, &file2, need_min, check)?;
-            self.run(
-                file1.borrow().slice(..split.token_idx1 as u32),
-                file2.borrow().slice(..split.token_idx2 as u32),
-                split.minimized_lo,
-                check,
-                depth + 1,
-            )?;
-
-            file1 = file1.slice(split.token_idx1 as u32..);
-            file2 = file2.slice(split.token_idx2 as u32..);
-            need_min = split.minimized_hi;
+            let (x, y) = (split.token_idx1 as u32, split.token_idx2 as u32);
+            // The two boxes mark disjoint indices. Recurse only into the smaller
+            // one so even a long run of one-sided splits halves the token count
+            // at every stack frame. Both input lengths are below i32::MAX.
+            if x + y <= u32::midpoint(file1.len(), file2.len()) {
+                self.run(
+                    file1.borrow().slice(..x),
+                    file2.borrow().slice(..y),
+                    split.minimized_lo,
+                    check,
+                    depth + 1,
+                )?;
+                file1 = file1.slice(x..);
+                file2 = file2.slice(y..);
+                need_min = split.minimized_hi;
+            } else {
+                self.run(
+                    file1.borrow().slice(x..),
+                    file2.borrow().slice(y..),
+                    split.minimized_hi,
+                    check,
+                    depth + 1,
+                )?;
+                file1 = file1.slice(..x);
+                file2 = file2.slice(..y);
+                need_min = split.minimized_lo;
+            }
         }
     }
 
@@ -324,4 +340,36 @@ struct Split {
     minimized_lo: bool,
     /// Whether the upper subproblem was minimized.
     minimized_hi: bool,
+}
+
+#[test]
+fn one_sided_splits_keep_the_same_anchor_without_exhausting_the_stack() {
+    use preprocess::PreprocessedFile;
+
+    let n = 512;
+    let before = PreprocessedFile {
+        tokens: (0..n).map(Token).collect(),
+        indices: (0..n).collect(),
+    };
+    let after = PreprocessedFile {
+        tokens: (0..n).rev().map(Token).collect(),
+        indices: (0..n).collect(),
+    };
+    let mut removed = vec![false; n as usize];
+    let mut added = vec![false; n as usize];
+    let mut search = Myers::try_new(removed.len(), added.len(), &mut |_| Ok(())).unwrap();
+    // Scale down the heuristic's edit window. Equal progress in both directions
+    // peels off one trailing insertion at a time until the last old token matches.
+    search.max_cost = 1;
+    search
+        .run(
+            FileSlice::new(&before, &mut removed),
+            FileSlice::new(&after, &mut added),
+            false,
+            &mut |_| Ok(()),
+            0,
+        )
+        .unwrap();
+    assert!(!removed[removed.len() - 1] && removed[..removed.len() - 1].iter().all(|&b| b));
+    assert!(!added[0] && added[1..].iter().all(|&b| b));
 }

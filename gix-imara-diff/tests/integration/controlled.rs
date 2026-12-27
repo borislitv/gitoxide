@@ -364,6 +364,53 @@ mod owned_tokens {
     }
 
     #[test]
+    fn append_only_growth_keeps_every_path_charged_on_stop_or_unwind() {
+        for unwind in [false, true] {
+            let mut harness = Harness::new();
+            let paths: Vec<_> = (0..2048)
+                .map(|_| try_copy_bytes(&[1; 67], &mut |e| harness.check(e)).unwrap())
+                .collect();
+            let mut interrupted = false;
+            for path in &paths {
+                let address = path.as_ptr() as usize;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    harness.arena.pin(address, &mut |event| {
+                        if !interrupted && event.processed >= 32 {
+                            interrupted = true;
+                            assert!(!unwind, "path relocation stop");
+                            return Err(Cancelled);
+                        }
+                        Ok(())
+                    })
+                }));
+                if !matches!(result, Ok(Ok(()))) {
+                    assert!(interrupted);
+                    assert_eq!(result.is_err(), unwind);
+                    assert_eq!(harness.budget.count(67), paths.len());
+                    harness.arena.pin(address, &mut |_| Ok(())).unwrap();
+                }
+            }
+            assert!(interrupted);
+            // Settle transient relocation charges before measuring the sparse
+            // mutable table. Both censuses keep exactly the same live paths.
+            harness.arena.begin_retention().unwrap();
+            for path in &paths {
+                harness.arena.retain(path.as_ptr() as usize);
+            }
+            harness.arena.end_retention(&mut |_| Ok(())).unwrap();
+            let before = harness.budget.total();
+            harness.arena.begin_retention().unwrap();
+            harness.arena.end_append_only_retention(&mut |_| Ok(())).unwrap();
+            assert!(harness.budget.total() < before);
+            assert_eq!(harness.budget.count(67), paths.len());
+            drop(paths);
+            harness.arena.begin_retention().unwrap();
+            harness.arena.end_retention(&mut |_| Ok(())).unwrap();
+            assert_eq!(harness.budget.count(67), 0);
+        }
+    }
+
+    #[test]
     fn stop_during_owned_registry_growth_finishes_move_before_freeing_tokens() {
         let mut harness = Harness::new();
         harness.stop_owned_move = true;
@@ -625,13 +672,13 @@ fn immutable_scope_preserves_live_roots_refunds_scratch_and_ends_protection() {
     arena.begin_retention().unwrap();
     arena.retain(roots[0].as_ptr() as usize);
     arena.end_retention(&mut |_| Ok(())).unwrap();
-    arena.pin(roots[0].as_ptr() as usize).unwrap();
+    arena.pin(roots[0].as_ptr() as usize, &mut |_| Ok(())).unwrap();
     arena.begin_pinned_scope(&mut |_| Ok(())).unwrap();
     let mut cleanup_checks = 0;
     for count in 2..=129 {
         let scratch = buffer(&mut arena, 96);
         let root = buffer(&mut arena, 64);
-        arena.pin(root.as_ptr() as usize).unwrap();
+        arena.pin(root.as_ptr() as usize, &mut |_| Ok(())).unwrap();
         roots.push(root);
         drop(scratch);
         arena.begin_retention().unwrap();
