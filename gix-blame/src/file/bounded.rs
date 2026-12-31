@@ -230,7 +230,14 @@ fn validate(data: gix_object::Data<'_>, check: &mut Check<'_>) -> Result {
         }
         gix_object::Kind::Tree => {
             let mut pos = 0;
+            let mut next = BYTE_CHUNK;
             while pos < data.data.len() {
+                // Charge a chunk of records, not a clock read per filename.
+                // Leave room for the bounded mode scan, even after an OID.
+                if pos + 8 >= next {
+                    tick(check, pos)?;
+                    next = pos + BYTE_CHUNK;
+                }
                 let mode = data.data[pos..]
                     .iter()
                     .take(8)
@@ -239,14 +246,14 @@ fn validate(data: gix_object::Data<'_>, check: &mut Check<'_>) -> Result {
                 pos += mode + 1;
                 let start = pos;
                 loop {
-                    let end = (pos + BYTE_CHUNK).min(data.data.len());
-                    let found = data.data[pos..end].iter().position(|&b| b == 0);
-                    tick(check, end)?;
-                    if let Some(off) = found {
+                    let end = next.min(data.data.len());
+                    if let Some(off) = data.data[pos..end].iter().position(|&b| b == 0) {
                         pos += off + 1;
                         break;
                     }
                     pos = end;
+                    tick(check, pos)?;
+                    next = pos + BYTE_CHUNK;
                     if pos - start > METADATA_LIMIT || pos == data.data.len() {
                         return Err(
                             message("controlled tree name is truncated or exceeds 64 KiB metadata limit").into(),
@@ -263,6 +270,7 @@ fn validate(data: gix_object::Data<'_>, check: &mut Check<'_>) -> Result {
                     return Err(message("truncated controlled tree object id").into());
                 }
             }
+            tick(check, pos)?;
         }
         _ => {}
     }

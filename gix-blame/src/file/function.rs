@@ -1707,21 +1707,35 @@ fn file_impl<'seed>(
             let mut modifications = VecOwner::new(Vec::new(), &shared);
             for (index, (parent_id, parent_commit_time)) in parent_ids.iter().enumerate() {
                 poll(check, Stage::Graph, index)?;
-                let changes_for_file_path = tree_diff_at_file_path(
-                    &odb,
-                    current_file_path.as_ref(),
-                    suspect,
-                    *parent_id,
-                    history,
-                    &mut stats,
-                    &mut diff_state,
-                    resource_cache,
-                    &mut buf,
-                    &mut buf2,
-                    &mut buf3,
-                    options.rewrites,
-                    check,
-                )?;
+                // The exact-parent pass resolved both ends of this path. A
+                // same-type modification already wins before rename detection.
+                // Keep discovery for additions, type changes and other parents.
+                let changes_for_file_path = if raw
+                    && !more_than_one_parent
+                    && let Some((_, (previous_id, mode), _)) = &previous_entry
+                    && same_file_type(*mode, current_mode)
+                {
+                    Some(TreeDiffChange::Modification {
+                        previous_id: *previous_id,
+                        id: entry_id,
+                    })
+                } else {
+                    tree_diff_at_file_path(
+                        &odb,
+                        current_file_path.as_ref(),
+                        suspect,
+                        *parent_id,
+                        history,
+                        &mut stats,
+                        &mut diff_state,
+                        resource_cache,
+                        &mut buf,
+                        &mut buf2,
+                        &mut buf3,
+                        options.rewrites,
+                        check,
+                    )?
+                };
                 if let Some(TreeDiffChange::Rewrite {
                     source_location,
                     source_id,
@@ -2680,14 +2694,20 @@ fn diff_bytes(
     check: &mut Check<'_>,
 ) -> Result<Vec<Change>> {
     if let Some(prepared) = prepared {
-        let (input, trimmed) = prepared
+        let view = prepared
             .try_prepare(previous_oid, old_data, oid, new_data, check)
             .map_err(|err| err.raise())?;
+        let input = view.input;
         let limits = if trim_tail {
-            trimmed
+            view.trimmed
         } else {
             (input.before.len(), input.after.len())
         };
+        if algorithm == gix_diff::blob::Algorithm::Myers
+            && let Some(hunk) = view.fixed_edit(limits)
+        {
+            return changes_from_hunks([hunk], input.after.len(), stats, check);
+        }
         try_changes_from_input(input, limits, input.after.len(), algorithm, stats, check)
     } else {
         try_blob_changes_from_data(old_data, new_data, algorithm, stats, trim_tail, check)
@@ -2768,7 +2788,7 @@ fn try_changes_from_input<T: AsRef<[u8]>>(
     stats: &mut Statistics,
     check: &mut Check<'_>,
 ) -> Result<Vec<Change>> {
-    use gix_diff::blob::{Diff, Hunk};
+    use gix_diff::blob::Diff;
 
     let before = &input.before[..before_lines];
     let after = &input.after[..after_lines];
@@ -2776,11 +2796,20 @@ fn try_changes_from_input<T: AsRef<[u8]>>(
         .and_then(|diff| diff.try_postprocess_lines_with(before, after, &input.interner, check))
         .map_err(|err| err.raise())?;
 
+    let hunks = diff.try_hunks(check).map_err(|err| err.raise())?;
+    changes_from_hunks(hunks, total_after_lines, stats, check)
+}
+
+fn changes_from_hunks(
+    hunks: impl IntoIterator<Item = gix_diff::blob::Hunk>,
+    total_after_lines: usize,
+    stats: &mut Statistics,
+    check: &mut Check<'_>,
+) -> Result<Vec<Change>> {
     let mut last_seen_after_end = 0;
     let mut changes = Vec::new();
-    for hunk in diff.try_hunks(check).map_err(|err| err.raise())? {
+    for gix_diff::blob::Hunk { before, after } in hunks {
         poll(check, Stage::Output, changes.len())?;
-        let Hunk { before, after } = hunk;
 
         // This checks for unchanged hunks.
         if after.start > last_seen_after_end {
@@ -2858,13 +2887,24 @@ fn find_path_entry_and_mode_in_commit(
         let tree = odb.find_tree_iter(&tree_id, buf2)?;
         stats.trees_decoded += 1;
         let mut found = None;
-        for entry in tree {
+        for (index, entry) in tree.enumerate() {
             let entry = entry?;
-            poll(check, Stage::Graph, 1)?;
-            if gix_diff::blob::control::try_cmp_bytes(entry.filename, component, check)
-                .map_err(|e| e.raise())?
-                .is_eq()
-            {
+            // Bound short-name comparisons to one byte chunk between polls.
+            // Longer names keep the chunked, interruptible comparator.
+            if index % 32 == 0 || entry.filename.len() > BYTE_CHUNK / 32 {
+                poll(check, Stage::Graph, index + 1)?;
+            }
+            if entry.filename.len() != component.len() {
+                continue;
+            }
+            let matches = if component.len() <= BYTE_CHUNK / 32 {
+                entry.filename == component
+            } else {
+                gix_diff::blob::control::try_cmp_bytes(entry.filename, component, check)
+                    .map_err(|e| e.raise())?
+                    .is_eq()
+            };
+            if matches {
                 found = Some((entry.oid.to_owned(), entry.mode));
                 break;
             }

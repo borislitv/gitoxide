@@ -480,6 +480,49 @@ mod owned_tokens {
 }
 
 #[test]
+fn separated_insertions_and_deletions_do_not_rescan_the_opposite_tail() {
+    use gix_imara_diff::Token;
+    const N: u32 = 16_384;
+    let base: Vec<_> = (0..N).map(Token).collect();
+    let mut expanded = Vec::new();
+    for i in 0..N {
+        expanded.push(Token(i));
+        if i % 2 == 0 {
+            expanded.push(Token(N + i));
+        }
+    }
+    for (before, after) in [(&base, &expanded), (&expanded, &base)] {
+        let diff = Diff::try_compute_with(Algorithm::Myers, before, after, N * 2, &mut |_| Ok(())).unwrap();
+        let mut work = 0;
+        let diff = diff
+            .try_postprocess_with(
+                before,
+                after,
+                |_: &[Token], hunk: std::ops::Range<u32>, _: u32| hunk.end,
+                &mut |event| {
+                    if event.stage == Stage::Postprocess {
+                        work += 1;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert!(work < 5 * N, "unchanged tail rescanned: {work} checkpoints");
+        let hunks = diff.try_hunks(&mut |_| Ok(())).unwrap();
+        assert_eq!(hunks.len(), N as usize / 2);
+        for (i, hunk) in (0..).zip(hunks) {
+            let at = 2 * i + 1;
+            let expected = 3 * i + 1..3 * i + 2;
+            if before.len() < after.len() {
+                assert_eq!((hunk.before, hunk.after), (at..at, expected));
+            } else {
+                assert_eq!((hunk.before, hunk.after), (expected, at..at));
+            }
+        }
+    }
+}
+
+#[test]
 fn large_distinct_token_diff_batches_numeric_work_without_losing_inner_stops() {
     use gix_imara_diff::Token;
     let before: Vec<_> = (0..20_000).map(Token).collect();

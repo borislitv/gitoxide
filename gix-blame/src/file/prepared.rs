@@ -38,7 +38,44 @@ const HISTORY_TOKEN_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const HISTORY_TOKEN_BUDGET_COUNT: usize = 1024;
 const LINE_WEIGHT_OVERHEAD_BYTES: usize = 64;
 
-type PreparedView<'a> = (&'a InternedInput<Vec<u8>>, (usize, usize));
+pub(super) struct PreparedView<'a> {
+    pub input: &'a InternedInput<Vec<u8>>,
+    pub trimmed: (usize, usize),
+    prefix: usize,
+    suffix: usize,
+}
+
+impl PreparedView<'_> {
+    /// Myers removes the common prefix and then the common suffix. A pure
+    /// insertion/deletion or a one-line substitution needs no search. Require
+    /// both sides to be immovable under the line sliders, including at a
+    /// trimmed EOF. Repeated context must still use the full postprocessor.
+    pub fn fixed_edit(&self, (old, new): (usize, usize)) -> Option<gix_diff::blob::Hunk> {
+        let start = self.prefix;
+        let old_end = self.input.before.len() - self.suffix;
+        let new_end = self.input.after.len() - self.suffix;
+        if old.checked_sub(old_end)? != new.checked_sub(new_end)? || old.max(new) >= i32::MAX as usize {
+            return None;
+        }
+        let before = &self.input.before[..old];
+        let after = &self.input.after[..new];
+        match (old_end - start, new_end - start) {
+            (0, 0) => return None,
+            (0, _) | (_, 0) => {}
+            (1, 1) if before[start] != after[start] => {}
+            _ => return None,
+        }
+        let fixed = |lines: &[gix_diff::blob::Token], end| {
+            start == end
+                || ((start == 0 || lines[start - 1] != lines[end - 1])
+                    && (end == lines.len() || lines[start] != lines[end]))
+        };
+        (fixed(before, old_end) && fixed(after, new_end)).then_some(gix_diff::blob::Hunk {
+            before: start as u32..old_end as u32,
+            after: start as u32..new_end as u32,
+        })
+    }
+}
 
 /// Query-local preparation retaining complete byte-identical lines for reuse.
 /// The diff view separately matches Git's zero-context common-tail trimming.
@@ -104,8 +141,10 @@ impl PreparedInput {
         suspect_id: ObjectId,
         suspect: &[u8],
     ) -> (&InternedInput<Vec<u8>>, (usize, usize)) {
-        self.try_prepare(parent_id, parent, suspect_id, suspect, &mut |_| Ok(()))
-            .expect("uncontrolled check never fails")
+        let view = self
+            .try_prepare(parent_id, parent, suspect_id, suspect, &mut |_| Ok(()))
+            .expect("uncontrolled check never fails");
+        (view.input, view.trimmed)
     }
 
     pub(super) fn try_prepare(
@@ -278,7 +317,12 @@ impl PreparedInput {
             .spare_offsets
             .partition_point(|&end| end <= suspect.len() - trimmed)
             - 1;
-        Ok((&self.input, (parent_lines, suspect_lines)))
+        Ok(PreparedView {
+            input: &self.input,
+            trimmed: (parent_lines, suspect_lines),
+            prefix: prefix_lines,
+            suffix: self.input.after.len() - suffix_line,
+        })
     }
 
     fn try_intern(&mut self, line: &[u8], check: &mut Check<'_>) -> Result<gix_diff::blob::Token, Cancelled> {
@@ -402,8 +446,28 @@ mod tests {
     fn check(prepared: &mut PreparedInput, parent: &[u8], suspect: &[u8]) -> gix_error::TestResult {
         let parent_id = gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, parent)?;
         let suspect_id = gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, suspect)?;
-        let (input, _) = prepared.prepare(parent_id, parent, suspect_id, suspect);
+        let view = prepared
+            .try_prepare(parent_id, parent, suspect_id, suspect, &mut |_| Ok(()))
+            .unwrap();
+        let input = view.input;
         let expected = InternedInput::new(parent, suspect);
+        for limits in [view.trimmed, (input.before.len(), input.after.len())] {
+            if let Some(hunk) = view.fixed_edit(limits) {
+                let before = &input.before[..limits.0];
+                let after = &input.after[..limits.1];
+                let diff = Diff::try_compute_with(
+                    Algorithm::Myers,
+                    before,
+                    after,
+                    input.interner.num_tokens(),
+                    &mut |_| Ok(()),
+                )
+                .unwrap()
+                .try_postprocess_lines_with(before, after, &input.interner, &mut |_| Ok(()))
+                .unwrap();
+                assert_eq!(diff.hunks().collect::<Vec<_>>(), [hunk]);
+            }
+        }
         assert_eq!(
             input
                 .before

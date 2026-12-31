@@ -1924,6 +1924,19 @@ fn empty_and_binary_content_have_complete_native_origins() {
 }
 
 #[test]
+fn same_path_modification_beats_a_deleted_exact_copy_across_a_mode_change() {
+    let repo = Repo::new();
+    let root = repo.commit(
+        &[(b"f", b"one\nold\n", "100644"), (b"other", b"one\nnew\n", "100644")],
+        &[],
+        5,
+    );
+    let tip = repo.commit(&[(b"f", b"one\nnew\n", "100755")], &[root], 10);
+    let native = repo.assert_blame(tip, b"f");
+    assert_eq!(native.iter().map(|line| line.commit).collect::<Vec<_>>(), [root, tip]);
+}
+
+#[test]
 fn a_later_renamed_whole_parent_wins_before_partial_parent_diffing() {
     let repo = Repo::new();
     let left = repo.commit(&[(b"f", b"one\nleft\n", "100644")], &[], 5);

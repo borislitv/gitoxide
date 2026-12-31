@@ -62,7 +62,11 @@ impl Hunk {
                 removed.len() as u32 != self.before.end || off == 0,
                 "broken hunk alignment {self:?} "
             );
-            let unchanged_tokens = try_find_next_change(removed, self.before.end, check)?
+            // Only a deletion at or before the next insertion can affect this
+            // hunk. Include the aligned flag (a replacement), but don't scan
+            // the entire unchanged suffix again for every isolated insertion.
+            let end = self.before.end as usize + (off - off_before) as usize + 1;
+            let unchanged_tokens = try_find_next_change(&removed[..end.min(removed.len())], self.before.end, check)?
                 .unwrap_or(removed.len() as u32 - self.before.end);
             if off_before + unchanged_tokens > off {
                 self.before.start = self.before.end + (off - off_before);
