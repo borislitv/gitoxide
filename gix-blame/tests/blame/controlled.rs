@@ -150,6 +150,56 @@ fn admitted_blame_pins_capacity_until_output_drop_and_handles_budget_failure() -
 }
 
 #[test]
+fn one_shot_stop_while_retiring_the_last_prepared_input_discards_the_outcome() -> gix_testtools::TestResult {
+    let Fixture {
+        odb,
+        mut resource_cache,
+        suspect,
+    } = Fixture::new()?;
+    let mut last_cleanup = 0;
+    for cancel in [false, true] {
+        let mut cleanups = 0;
+        let mut freed = false;
+        let result = gix_blame::file_with_control(
+            &odb,
+            gix_blame::Start::Commit(suspect),
+            None,
+            &mut resource_cache,
+            BStr::new("simple.txt"),
+            Default::default(),
+            gix_blame::Tuning {
+                reuse_line_tokens: true,
+                retain_current_input_tokens: true,
+                reuse_unchanged_runs: true,
+                bounded_resource_cache: true,
+                index_changes: true,
+            },
+            &mut |event| {
+                freed |= matches!(event.stage, Stage::BackingFreed { .. });
+                if freed && event.stage == Stage::Cleanup {
+                    cleanups += 1;
+                    if cancel && cleanups == last_cleanup {
+                        return Err(Cancelled);
+                    }
+                }
+                Ok(())
+            },
+        );
+        if cancel {
+            assert_eq!(
+                result.err().map(|e| e.to_string()).as_deref(),
+                Some("diff operation cancelled")
+            );
+        } else {
+            assert_eq!(result?.entries.len(), 4);
+            assert!(cleanups > 0);
+            last_cleanup = cleanups;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn cancelling_a_huge_content_line_does_not_cancel_an_independent_blame() -> gix_testtools::TestResult {
     // Acquire public upstream fixtures before entering the cancellation gate.
     let mut healthy = Fixture::new()?;

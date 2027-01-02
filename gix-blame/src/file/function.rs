@@ -361,6 +361,22 @@ fn validate_native_profile(start: &Start, options: &Options) -> Result {
     Ok(())
 }
 
+// Drop and arena cleanup must run to completion. Keep delivering their
+// events, but never lose a one-shot stop at the next fallible checkpoint.
+fn latch_stop<'a>(
+    check: &'a mut Check<'_>,
+    stopped: &'a mut bool,
+) -> impl FnMut(Checkpoint) -> std::result::Result<(), gix_diff::blob::control::Cancelled> + 'a {
+    move |event| {
+        *stopped |= check(event).is_err();
+        if *stopped {
+            Err(gix_diff::blob::control::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn file_admitted(
     odb: impl gix_object::Find + gix_object::FindHeader,
@@ -385,18 +401,9 @@ fn file_admitted(
     // Only the completed-attribution walk emits path pins during traversal.
     // The ordinary trace phase has its own, non-overlapping pinned scope.
     let appending = std::cell::Cell::new(completion.is_some());
-    // Drop and arena cleanup must run to completion. Keep delivering their
-    // events, but never lose a one-shot stop at the next fallible checkpoint.
     // The final Output poll also covers retirement of the last scratch owner.
     let mut stopped = false;
-    let check: &mut Check<'_> = &mut |event| {
-        stopped |= check(event).is_err();
-        if stopped {
-            Err(gix_diff::blob::control::Cancelled)
-        } else {
-            Ok(())
-        }
-    };
+    let check: &mut Check<'_> = &mut latch_stop(check, &mut stopped);
     let mut controlled = |event: Checkpoint| {
         match event.stage {
             Stage::Backing { old, new } => return allocations.allocated(old, new, event.processed),
@@ -1140,7 +1147,8 @@ pub fn file_with_control(
     tuning: crate::Tuning,
     check: &mut Check<'_>,
 ) -> Result<Outcome> {
-    file_controlled(
+    let mut stopped = false;
+    let (outcome, _) = file_controlled(
         odb,
         start,
         cache,
@@ -1148,12 +1156,16 @@ pub fn file_with_control(
         file_path,
         options,
         tuning,
-        check,
+        &mut latch_stop(check, &mut stopped),
         None,
         &mut None,
         None,
-    )
-    .map(|(outcome, _)| outcome)
+    )?;
+    // Unlike the admitted path, there is no final output census after cleanup.
+    if stopped {
+        return Err(gix_diff::blob::control::Cancelled.raise());
+    }
+    Ok(outcome)
 }
 
 #[expect(clippy::too_many_arguments)]
