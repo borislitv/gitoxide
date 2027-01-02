@@ -642,13 +642,16 @@ mod tests {
 
     #[test]
     fn sibling_does_not_credit_evicted_parent_owners() -> gix_error::TestResult {
+        use std::io::Write;
+
         let mut input = PreparedInput::default().with_current_input_credit();
         let id = |bytes: &[u8]| gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, bytes);
         let child = b"child\n";
-        let distinct = (0..=HISTORY_TOKEN_BUDGET_COUNT)
-            .map(|n| format!("{n}\n"))
-            .collect::<String>();
-        input.prepare(id(distinct.as_bytes())?, distinct.as_bytes(), id(child)?, child);
+        let mut distinct = Vec::new();
+        for n in 0..=HISTORY_TOKEN_BUDGET_COUNT {
+            writeln!(distinct, "{n}")?;
+        }
+        input.prepare(id(&distinct)?, &distinct, id(child)?, child);
         check(&mut input, b"small\n", child)?;
         assert_eq!(input.input.interner.num_tokens(), 2);
         let large = vec![b'x'; HISTORY_TOKEN_BUDGET_BYTES + 1];
