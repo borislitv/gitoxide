@@ -82,6 +82,10 @@ impl PreparedView<'_> {
 #[derive(Default)]
 pub(super) struct PreparedInput {
     parent_id: Option<ObjectId>,
+    // A cold child was interned alone, so its distinct owner count and
+    // weight are exact. A linear advance has no such proof.
+    child: Option<(ObjectId, usize, usize)>,
+    shared_prefix: usize,
     input: OwnedByteInput,
     offsets: Vec<usize>,
     spare_offsets: Vec<usize>,
@@ -101,8 +105,8 @@ impl PreparedInput {
         self.input.retain_backings(check)
     }
     pub(super) fn clear_with_control(&mut self, check: &mut Check<'_>) {
+        self.invalidate();
         self.input.clear_with_control(check);
-        self.parent_id = None;
     }
     pub(super) fn with_current_input_credit(mut self) -> Self {
         self.current_input_credit = true;
@@ -131,6 +135,8 @@ impl PreparedInput {
 
     pub(super) fn invalidate(&mut self) {
         self.parent_id = None;
+        self.child = None;
+        self.shared_prefix = 0;
     }
 
     #[cfg(test)]
@@ -158,22 +164,34 @@ impl PreparedInput {
         self.reused_run_lines = 0;
         // Bound history retention, allowing the current pair's actual input on
         // top of this budget. A merge, rename or traversal jump may miss reuse.
-        let current_weight = if self.current_input_credit {
-            self.current_pair_weight
-        } else {
-            0
-        };
-        if self.parent_id == Some(suspect_id)
+        // Both views are complete, even when the previous diff trimmed its tail.
+        // Consume the hints before fallible work; only a finished pair may restore them.
+        let linear = self.parent_id == Some(suspect_id);
+        let mut child = self.child.filter(|(id, _, _)| *id == suspect_id && !linear);
+        // A sibling may credit only distinct owners proven to belong to the
+        // child, never bytes or tokens that belonged solely to its old parent.
+        let (current_count, weight) = child.map_or(
+            (
+                self.input.before.len() + self.input.after.len(),
+                self.current_pair_weight,
+            ),
+            |(_, count, bytes)| (count, bytes),
+        );
+        let current_weight = if self.current_input_credit { weight } else { 0 };
+        let old_prefix = self.shared_prefix;
+        self.invalidate();
+        if (linear || child.is_some())
             && self.retained_bytes > HISTORY_TOKEN_BUDGET_BYTES
             && self.retained_bytes.saturating_sub(current_weight) <= HISTORY_TOKEN_BUDGET_BYTES
         {
             self.credited_pairs += 1;
         }
-        if self.parent_id != Some(suspect_id)
+        let mut reusable = old_prefix;
+        if !(linear || child.is_some())
             || self.retained_bytes.saturating_sub(current_weight) > HISTORY_TOKEN_BUDGET_BYTES
-            || self.input.interner.num_tokens() as usize
-                > HISTORY_TOKEN_BUDGET_COUNT + self.input.before.len() + self.input.after.len()
+            || self.input.interner.num_tokens() as usize > HISTORY_TOKEN_BUDGET_COUNT + current_count
         {
+            reusable = 0;
             self.resets += 1;
             self.clear_with_control(check);
             self.retained_bytes = 0;
@@ -187,10 +205,20 @@ impl PreparedInput {
                 position += line.len();
                 gix_diff::blob::control::try_push(&mut self.offsets, position, check)?;
             }
-        } else {
+            child = Some((
+                suspect_id,
+                self.input.interner.num_tokens() as usize,
+                self.retained_bytes,
+            ));
+        } else if linear {
             // The last parent is the current suspect in a linear traversal.
             let (before, after) = self.input.sequences_mut();
             std::mem::swap(before, after);
+            child = Some((suspect_id, 0, 0));
+        } else {
+            // Another parent of the same child. Keep the token orientation;
+            // the child's offsets are in the previous pair's spare buffer.
+            std::mem::swap(&mut self.offsets, &mut self.spare_offsets);
         }
 
         let common = try_common_prefix(parent, suspect, check)?;
@@ -223,10 +251,18 @@ impl PreparedInput {
         }
 
         let (before, after) = self.input.sequences_mut();
-        before.clear();
-        extend(before, &after[..prefix_lines], check)?;
-        self.spare_offsets.clear();
-        extend(&mut self.spare_offsets, &self.offsets[..=prefix_lines], check)?;
+        // In either orientation the scratch vectors still contain the last
+        // pair's exact common prefix. Keep only the intersection of both proofs.
+        let keep = reusable.min(prefix_lines);
+        before.truncate(keep);
+        extend(before, &after[keep..prefix_lines], check)?;
+        let kept_offsets = (keep + 1).min(self.spare_offsets.len());
+        self.spare_offsets.truncate(kept_offsets);
+        extend(
+            &mut self.spare_offsets,
+            &self.offsets[kept_offsets..prefix_lines + 1],
+            check,
+        )?;
         let mut position = prefix_bytes;
         let mut nearby = prefix_lines;
         while position < parent_suffix {
@@ -298,7 +334,6 @@ impl PreparedInput {
             poll(check, Stage::Copy, self.spare_offsets.len())?;
         }
         std::mem::swap(&mut self.offsets, &mut self.spare_offsets);
-        self.parent_id = Some(parent_id);
         // The current pair is already required for diffing. Its conservative
         // line-data/entry weight must not force history eviction on every edge
         // when a single input exceeds the historical-retention budget. Recheck
@@ -317,6 +352,9 @@ impl PreparedInput {
             .spare_offsets
             .partition_point(|&end| end <= suspect.len() - trimmed)
             - 1;
+        self.parent_id = Some(parent_id);
+        self.child = child;
+        self.shared_prefix = prefix_lines;
         Ok(PreparedView {
             input: &self.input,
             trimmed: (parent_lines, suspect_lines),
@@ -330,7 +368,6 @@ impl PreparedInput {
         let token = match self.input.try_intern(line, check) {
             Ok(token) => token,
             Err(error) => {
-                self.parent_id = None;
                 self.retained_bytes = 0;
                 return Err(error);
             }
@@ -563,6 +600,61 @@ mod tests {
                 check(&mut prepared, b"unrelated\n", b"branch\n")?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_and_linear_views_keep_only_proven_prefixes() -> gix_error::TestResult {
+        let mut input = PreparedInput::default()
+            .with_unchanged_runs()
+            .with_current_input_credit();
+        let mut child = b"a\r\nb\nc\n\xff\n".to_vec();
+        child.extend_from_slice(&b"tail\n".repeat(513));
+        child.extend_from_slice(b"unterminated");
+        let first = [b"a\r\nb\nc\nother\n".as_slice(), &child[9..]].concat();
+        let second = [b"a\r\nshort\n".as_slice(), &child[5..]].concat();
+        let third = [second.as_slice(), b"-more"].concat();
+        check(&mut input, &first, &child)?;
+        check(&mut input, &second, &child)?;
+        check(&mut input, &third, &second)?;
+        check(&mut input, b"", &second)?;
+        check(&mut input, b"empty\n", b"")?;
+        assert_eq!(input.resets(), 1);
+        input.invalidate();
+        check(&mut input, &child, b"empty\n")?;
+        assert_eq!(input.resets(), 2);
+        let id = |bytes: &[u8]| gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, bytes);
+        assert!(
+            input
+                .try_prepare(id(&first)?, &first, id(b"empty\n")?, b"empty\n", &mut |event| {
+                    if event.stage == Stage::Common {
+                        Err(Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+        );
+        check(&mut input, &first, b"empty\n")?;
+        assert_eq!(input.resets(), 3, "a cancelled pair cannot seed another view");
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_does_not_credit_evicted_parent_owners() -> gix_error::TestResult {
+        let mut input = PreparedInput::default().with_current_input_credit();
+        let id = |bytes: &[u8]| gix_object::compute_hash(gix_hash::Kind::Sha1, gix_object::Kind::Blob, bytes);
+        let child = b"child\n";
+        let distinct = (0..=HISTORY_TOKEN_BUDGET_COUNT)
+            .map(|n| format!("{n}\n"))
+            .collect::<String>();
+        input.prepare(id(distinct.as_bytes())?, distinct.as_bytes(), id(child)?, child);
+        check(&mut input, b"small\n", child)?;
+        assert_eq!(input.input.interner.num_tokens(), 2);
+        let large = vec![b'x'; HISTORY_TOKEN_BUDGET_BYTES + 1];
+        input.prepare(id(&large)?, &large, id(child)?, child);
+        check(&mut input, b"last\n", child)?;
+        assert_eq!(input.input.interner.num_tokens(), 2);
         Ok(())
     }
 

@@ -58,11 +58,31 @@ pub(crate) fn apply(base: &[u8], target: &mut [u8], data: &[u8]) -> Result {
 /// not have a contiguous mapping of the complete pack file.
 pub fn reconstruct_controlled(base: &[u8], target: &mut [u8], data: &[u8], check: &dyn Fn() -> Result) -> Result {
     check()?;
-    let (result_size, commands) = instructions(data, base.len())?;
-    if result_size != target.len() {
+    let commands = checked_commands(data, base.len(), target.len())?;
+    apply_controlled(base, target, commands, check)
+}
+
+/// Reconstruct into pre-admitted append-only storage without zero-filling it first.
+/// The sink must append the entire chunk or fail. Its output remains unverified:
+/// discard partial bytes on any error, including a failed final cancellation check.
+pub fn reconstruct_into_controlled(
+    base: &[u8],
+    target_len: usize,
+    data: &[u8],
+    check: &dyn Fn() -> Result,
+    write: impl FnMut(&[u8]) -> Result,
+) -> Result {
+    check()?;
+    let commands = checked_commands(data, base.len(), target_len)?;
+    apply_chunks(base, target_len, commands, check, write)
+}
+
+fn checked_commands(data: &[u8], base_len: usize, target_len: usize) -> Result<&[u8]> {
+    let (result_size, commands) = instructions(data, base_len)?;
+    if result_size != target_len {
         bail!(corrupt("delta size headers disagree with admitted buffers"));
     }
-    apply_controlled(base, target, commands, check)
+    Ok(commands)
 }
 
 pub(crate) fn apply_controlled(base: &[u8], mut target: &mut [u8], data: &[u8], check: impl Fn() -> Result) -> Result {
@@ -70,6 +90,7 @@ pub(crate) fn apply_controlled(base: &[u8], mut target: &mut [u8], data: &[u8], 
         let (out, rest) = std::mem::take(&mut target).split_at_mut(bytes.len());
         out.copy_from_slice(bytes);
         target = rest;
+        Ok(())
     })
 }
 
@@ -85,7 +106,10 @@ pub(crate) fn apply_to_vec_controlled(
         "the decoder reserves the checked result size first"
     );
     target.clear();
-    apply_chunks(base, result_size, data, check, |bytes| target.extend_from_slice(bytes))
+    apply_chunks(base, result_size, data, check, |bytes| {
+        target.extend_from_slice(bytes);
+        Ok(())
+    })
 }
 
 fn apply_chunks(
@@ -93,7 +117,7 @@ fn apply_chunks(
     mut remaining: usize,
     data: &[u8],
     check: impl Fn() -> Result,
-    mut write: impl FnMut(&[u8]),
+    mut write: impl FnMut(&[u8]) -> Result,
 ) -> Result {
     fn next_byte(data: &[u8], i: &mut usize) -> Result<u8> {
         let byte = *data
@@ -160,7 +184,7 @@ fn apply_chunks(
             .ok_or_raise(|| corrupt("delta instructions produced more bytes than promised"))?;
         for chunk in bytes.chunks(32 * 1024) {
             check()?;
-            write(chunk);
+            write(chunk)?;
         }
     }
     debug_assert_eq!(
@@ -229,6 +253,49 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn reconstruction_propagates_sink_failure_and_checks_size_before_writing() {
+        let data = b"\x04\x06\x90\x04\x02xy";
+        let mut bytes = Vec::new();
+        let err = super::reconstruct_into_controlled(b"base", 6, data, &|| Ok(()), |chunk| {
+            if !bytes.is_empty() {
+                return Err(gix_error::message("sink full").into());
+            }
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "sink full");
+        assert_eq!(bytes, b"base");
+        assert!(
+            super::reconstruct_into_controlled(b"base", 7, data, &|| Ok(()), |_| panic!("size not checked"))
+                .unwrap_err()
+                .is_corrupted()
+        );
+    }
+
+    #[test]
+    fn final_check_can_reject_a_fully_appended_result() {
+        let appended = std::cell::Cell::new(0);
+        let result = super::reconstruct_into_controlled(
+            b"abcd",
+            4,
+            b"\x04\x04\x90\x04",
+            &|| {
+                if appended.get() == 4 {
+                    return Err(gix_error::cancelled("stop").into());
+                }
+                Ok(())
+            },
+            |chunk| {
+                appended.set(appended.get() + chunk.len());
+                Ok(())
+            },
+        );
+        assert!(result.unwrap_err().is_cancelled());
+        assert_eq!(appended.get(), 4);
     }
 
     #[test]

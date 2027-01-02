@@ -385,6 +385,18 @@ fn file_admitted(
     // Only the completed-attribution walk emits path pins during traversal.
     // The ordinary trace phase has its own, non-overlapping pinned scope.
     let appending = std::cell::Cell::new(completion.is_some());
+    // Drop and arena cleanup must run to completion. Keep delivering their
+    // events, but never lose a one-shot stop at the next fallible checkpoint.
+    // The final Output poll also covers retirement of the last scratch owner.
+    let mut stopped = false;
+    let check: &mut Check<'_> = &mut |event| {
+        stopped |= check(event).is_err();
+        if stopped {
+            Err(gix_diff::blob::control::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
     let mut controlled = |event: Checkpoint| {
         match event.stage {
             Stage::Backing { old, new } => return allocations.allocated(old, new, event.processed),
@@ -1702,7 +1714,23 @@ fn file_impl<'seed>(
                 }
             }
 
-            materialize_transfer(&mut forwarded, &mut hunks_to_blame, check)?;
+            // A whole-file commit starts with one ordered range. Exact
+            // transfers (even at merges) and single-parent projections preserve
+            // order. Never assume monotonicity after competing parents.
+            let linear = inline
+                && all_current
+                && projectable
+                && parent_ids.len() == 1
+                && snapshot.is_some()
+                && matches!(options.ranges, crate::BlameRanges::WholeFile)
+                && index_changes
+                && !options.debug_track_path
+                && previous_entry
+                    .as_ref()
+                    .is_some_and(|(_, (_, mode), _)| same_file_type(*mode, current_mode));
+            if !linear {
+                materialize_transfer(&mut forwarded, &mut hunks_to_blame, check)?;
+            }
             let more_than_one_parent = parent_ids.len() > 1;
             let mut modifications = VecOwner::new(Vec::new(), &shared);
             for (index, (parent_id, parent_commit_time)) in parent_ids.iter().enumerate() {
@@ -1844,6 +1872,30 @@ fn file_impl<'seed>(
                             memo,
                             raw_blobs,
                         )?;
+                        if linear {
+                            let mut pending = VecOwner::new(Vec::new(), &shared);
+                            project_linear(
+                                &hunks_to_blame,
+                                &changes,
+                                *parent_id,
+                                &mut pending,
+                                |destination, source, check| {
+                                    let entry = BlameEntry::new(destination, source, suspect, None);
+                                    finalize_entry(entry, &previous, &mut out, &mut links, check)
+                                },
+                                check,
+                            )?;
+                            // This retirement is still part of the live walk, not
+                            // Drop cleanup: a one-shot cancellation must propagate.
+                            while !hunks_to_blame.is_empty() {
+                                let left = hunks_to_blame.len().saturating_sub(32);
+                                hunks_to_blame.truncate(left);
+                                poll(check, Stage::Cleanup, left)?;
+                            }
+                            *hunks_to_blame = pending.take();
+                            forwarded = Some(*parent_id);
+                            break 'origin;
+                        }
                         *hunks_to_blame = attribute_changes(
                             hunks_to_blame.take(),
                             changes,
@@ -1926,22 +1978,7 @@ fn file_impl<'seed>(
                     // that have only `suspect` left in `suspects` have not passed blame to any
                     // parent, and so they can be converted to a `BlameEntry` and moved to
                     // `out`.
-                    if let Some(previous) = previous
-                        .as_ref()
-                        .map_err(|_| message("a completed native origin still has an unchanged parent").raise())?
-                    {
-                        let previous = copy_previous(previous, check)?;
-                        gix_diff::blob::control::try_push(
-                            &mut links,
-                            TraceLink {
-                                final_start: entry.start_in_blamed_file,
-                                previous: TracePrevious::Local(previous),
-                            },
-                            check,
-                        )
-                        .map_err(|e| e.raise())?;
-                    }
-                    gix_diff::blob::control::try_push(&mut out, entry, check).map_err(|e| e.raise())?;
+                    finalize_entry(entry, &previous, &mut out, &mut links, check)?;
                     continue;
                 }
                 unblamed_hunk.remove_blame(suspect);
@@ -1997,6 +2034,87 @@ fn file_impl<'seed>(
         blame_path: options.debug_track_path.then(|| blame_path.take()),
         previous_revisions,
     })
+}
+
+fn finalize_entry(
+    entry: BlameEntry,
+    previous: &std::result::Result<Option<PreviousOrigin>, ()>,
+    out: &mut Vec<BlameEntry>,
+    links: &mut Vec<TraceLink<'_>>,
+    check: &mut Check<'_>,
+) -> Result {
+    if let Some(previous) = previous
+        .as_ref()
+        .map_err(|_| message("a completed native origin still has an unchanged parent").raise())?
+    {
+        let previous = copy_previous(previous, check)?;
+        gix_diff::blob::control::try_push(
+            links,
+            TraceLink {
+                final_start: entry.start_in_blamed_file,
+                previous: TracePrevious::Local(previous),
+            },
+            check,
+        )
+        .map_err(|e| e.raise())?;
+    }
+    gix_diff::blob::control::try_push(out, entry, check).map_err(|e| e.raise())
+}
+
+// Intersect two ordered partitions once. Only the live frontier has gaps;
+// the diff covers the entire child (including any trimmed common tail).
+// Emit final fragments directly, without first building multi-owner hunks.
+fn project_linear(
+    live: &[UnblamedHunk],
+    changes: &[Change],
+    parent: ObjectId,
+    pending: &mut Vec<UnblamedHunk>,
+    mut finish: impl FnMut(std::ops::Range<u32>, std::ops::Range<u32>, &mut Check<'_>) -> Result,
+    check: &mut Check<'_>,
+) -> Result {
+    let mut next = 0;
+    let mut parent_start = 0;
+    for (index, change) in changes.iter().enumerate() {
+        poll(check, Stage::Attribution, index)?;
+        let (child, parent_len, unchanged) = match change {
+            Change::Unchanged(range) => (range, range.end - range.start, true),
+            Change::AddedOrReplaced(range, deleted) => (range, *deleted, false),
+            Change::Deleted(_, deleted) => {
+                parent_start += deleted;
+                continue;
+            }
+        };
+        while let Some(hunk) = live.get(next) {
+            let source = &hunk.suspects[0].1;
+            if source.start >= child.end {
+                break;
+            }
+            let start = source.start.max(child.start);
+            let end = source.end.min(child.end);
+            let dest = hunk.range_in_blamed_file.start + (start - source.start);
+            let destination = dest..dest + (end - start);
+            if unchanged {
+                let from = parent_start + (start - child.start);
+                let mut retained = UnblamedHunk::new(destination, parent);
+                retained.suspects[0].1 = from..from + (end - start);
+                gix_diff::blob::control::try_push(pending, retained, check).map_err(|e| e.raise())?;
+            } else {
+                finish(destination, start..end, check)?;
+            }
+            if source.end > child.end {
+                break;
+            }
+            next += 1;
+            if next.is_multiple_of(32) {
+                poll(check, Stage::Attribution, next)?;
+            }
+        }
+        parent_start += parent_len;
+        if next == live.len() {
+            return Ok(());
+        }
+    }
+    bail!("incomplete linear blame mapping")
 }
 
 fn has_parent(hunks: &[UnblamedHunk], parent: &ObjectId, check: &mut Check<'_>) -> Result<bool> {

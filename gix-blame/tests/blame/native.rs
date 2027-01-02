@@ -497,6 +497,27 @@ fn mapping_work_snapshots_distinguish_cold_warm_and_mixed_real_units() {
 }
 
 #[test]
+fn linear_fragments_survive_gaps_deletions_exact_transfers_and_a_rename() {
+    let repo = Repo::new();
+    let mut body = (0..256).map(|i| format!("line-{i:03}\n")).collect::<Vec<_>>();
+    let root = repo.commit(&[(b"old", body.concat().as_bytes(), "100644")], &[], 1);
+    let mut tip = repo.commit(&[(b"f", body.concat().as_bytes(), "100644")], &[root], 2);
+    for step in 0..5 {
+        for index in (step..body.len()).step_by(9) {
+            body[index] = format!("replaced-{step}-{index}\n");
+        }
+        body.drain(23..27);
+        body.insert(7, format!("added-{step}\n"));
+        let bytes = body.concat();
+        tip = repo.commit(&[(b"f", bytes.as_bytes(), "100644")], &[tip], 3 + step as u32 * 2);
+        tip = repo.commit(&[(b"f", bytes.as_bytes(), "100644")], &[tip], 4 + step as u32 * 2);
+    }
+    let lines = repo.assert_blame(tip, b"f");
+    assert!(lines.iter().any(|line| line.commit == root));
+    assert!(lines.iter().any(|line| line.commit != root));
+}
+
+#[test]
 fn lazy_indentation_preserves_unique_edits_repeated_blank_and_long_context_origins() {
     let mut long_before = b"head\n".to_vec();
     for _ in 0..(3 * gix_diff::blob::control::BYTE_CHUNK / 2) {
@@ -733,44 +754,53 @@ fn unrenamed_fragmented_history_bounds_path_work_and_stops_inside_origin_guard()
     drop(result);
     assert_eq!(state.lock().unwrap().0, 0);
 
-    let mut visited = 0;
-    let mut stopped = false;
-    let mut guard_work = 0;
-    let result = gix_blame::file_with_allocations(
-        &odb,
-        gix_blame::Start::Commit(tip),
-        None,
-        &mut platform,
-        "file.txt".into(),
-        gix_blame::Options {
-            diff_algorithm: gix_diff::blob::Algorithm::Myers,
-            rewrites: None,
-            ..Default::default()
-        },
-        tuning,
-        Arc::new(super::deep::Budget(state.clone(), 4 * 1024 * 1024)),
-        &mut |event| {
-            if event.stage == Stage::Commit {
-                visited = event.processed;
-            }
-            if visited == REVISIONS - 2 && event.stage == Stage::Attribution && event.processed > BYTE_CHUNK / 2 {
-                assert!(
-                    event.processed <= BYTE_CHUNK,
-                    "origin guard exceeded its fixed-ID work budget"
-                );
-                guard_work = event.processed;
-                stopped = true;
-            }
-            if stopped { Err(Cancelled) } else { Ok(()) }
-        },
-    );
-    assert!(
-        stopped,
-        "must reach positive bounded origin-guard work in a fragmented real traversal"
-    );
-    assert!(result.is_err(), "guard stop must not return partial blame");
-    assert_eq!(state.lock().unwrap().0, 0);
-    eprintln!("ORIGIN_257 stopped_commit={visited} fixed_id_work={guard_work}");
+    for (index_changes, stage) in [
+        (false, Stage::Attribution),
+        (true, Stage::Attribution),
+        (true, Stage::Cleanup),
+    ] {
+        let mut visited = 0;
+        let mut stopped = false;
+        let result = gix_blame::file_with_allocations(
+            &odb,
+            gix_blame::Start::Commit(tip),
+            None,
+            &mut platform,
+            "file.txt".into(),
+            gix_blame::Options {
+                diff_algorithm: gix_diff::blob::Algorithm::Myers,
+                rewrites: None,
+                ..Default::default()
+            },
+            gix_blame::Tuning {
+                index_changes,
+                ..tuning
+            },
+            Arc::new(super::deep::Budget(state.clone(), 4 * 1024 * 1024)),
+            &mut |event| {
+                if event.stage == Stage::Commit {
+                    visited = event.processed;
+                }
+                let inside = if index_changes {
+                    event.processed >= 128
+                } else {
+                    event.processed > BYTE_CHUNK / 2
+                };
+                if !stopped && visited == REVISIONS - 2 && event.stage == stage && inside {
+                    assert!(event.processed <= BYTE_CHUNK, "unbounded frontier work");
+                    stopped = true;
+                    return Err(Cancelled);
+                }
+                Ok(())
+            },
+        );
+        assert!(stopped, "must reach bounded work in a fragmented traversal: {stage:?}");
+        assert!(
+            result.is_err(),
+            "a one-shot stop at {stage:?} (indexed={index_changes}) must not return partial blame"
+        );
+        assert_eq!(state.lock().unwrap().0, 0);
+    }
 }
 
 #[test]
